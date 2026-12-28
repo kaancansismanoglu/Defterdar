@@ -1,0 +1,3254 @@
+-- Lider listesi oyun icinden ayarlanir: /defterdar lider ekle Ad
+local LIDERLER = {}
+-- raid filtresindeki secenekler (isim birebir eslesmeli)
+local RAIDLER = { "Onyxia's Lair", "Hyjal Summit", "The Barrow Deeps" }
+local MIN_KALITE = 4        -- 4 = epic
+local GECMIS = 30 * 86400   -- senkronda son 30 gunde degisenler gider
+local PREFIX = "Defterdar1"
+local SATIR = 14
+local PUAN = 5                -- SR'da roll atip kaybedene eklenen loot puani
+local OFFICER = "Officer"      -- senkrona girebilecek en dusuk rutbenin tam adi; herkeste ayni olmali
+local TURLER = { "SR", "MS", "OS", "DE" }   -- soft reserve, main spec, off spec, disenchant
+
+-- ---------- Isimler ----------
+-- Forever'da realm yok, soyad var. UnitName soyadi ikinci deger olarak verir; baska yerlerde
+-- "Ad Soyad", "Ad-Soyad" ya da sonunda sunucu etiketi gorulebilir. Addon hep "Ad Soyad" saklar.
+local function isServer(text)
+  local server = (GetRealmName and GetRealmName() or ""):gsub("[%s%-]", ""):lower()
+  return server ~= "" and text:gsub("[%s%-]", ""):lower() == server
+end
+
+local function shortName(raw)
+  local name = strtrim(raw)
+  local before, after = name:match("^(.+)%-([^%-]+)$")
+  if after and isServer(after) then name = before end
+  if not name:find(" ", 1, true) then name = name:gsub("%-", " ", 1) end
+  return name
+end
+
+local function unitName(unit)
+  local first, last = UnitName(unit)
+  if not first or (issecretvalue and (issecretvalue(first) or issecretvalue(last))) then return end
+  if last and last ~= "" and not isServer(last) and not first:find("[%s%-]") then return first .. " " .. last end
+  return shortName(first)
+end
+
+local function me()
+  return unitName("player") or "?"
+end
+
+-- fisilti hedefi "Ad-Soyad" ister
+local function whisperName(name)
+  return (name:gsub(" ", "-", 1))
+end
+
+local queue, queued, lastRequest, heard = {}, {}, {}, {}
+
+local function enqueue(msg, to, first)
+  local key = to .. "\t" .. msg
+  if queued[key] then return end   -- ayni mesaj zaten bekliyor
+  queued[key] = true
+  table.insert(queue, first and 1 or #queue + 1, { msg, to, key })
+end
+
+local function dequeue()
+  queued[table.remove(queue, 1)[3]] = nil
+end
+
+-- Mesajlar sadece listedeki liderlere fisiltiyla gider
+local function push(msg, to)
+  if to then enqueue(msg, to) return end
+  for name in pairs(LIDERLER) do
+    if name ~= me() then enqueue(msg, name) end
+  end
+end
+
+-- guild'deki tam ad, cevrimici mi, rutbe sirasi (0 = Guild Master)
+local function member(name)
+  for k = 1, GetNumGuildMembers() do
+    local full, _, rank, _, _, _, _, _, online = GetGuildRosterInfo(k)
+    if full and shortName(full) == name then return full, online and true or false, rank end
+  end
+end
+
+-- guild listesindeki rutbeler: sira -> ad
+local function ranks()
+  local out = {}
+  for k = 1, GetNumGuildMembers() do
+    local _, rankName, rank = GetGuildRosterInfo(k)
+    if rank then out[rank] = rankName end
+  end
+  return out
+end
+
+-- bu adda rutbe yoksa yalnizca Guild Master
+local function rankLimit()
+  for rank, rankName in pairs(ranks()) do
+    if strtrim(rankName):lower() == OFFICER:lower() then return rank end
+  end
+  return 0
+end
+
+-- nil: uygun ; "guild": guild'de yok ; "rank": rutbesi yetersiz
+local function blocked(name)
+  if not IsInGuild() then return "guild" end
+  if GetNumGuildMembers() == 0 then return end   -- guild listesi henuz gelmedi
+  local full, _, rank = member(name)
+  if not full then return "guild" end
+  if rank > rankLimit() then return "rank" end
+end
+
+-- cevrimdisi birine fisildamamak icin guild listesinden bak
+local function target(name)
+  if blocked(name) then return end
+  local full, online = member(name)
+  if full and (online or GetTime() - (heard[name] or -999) < 120) then return whisperName(name) end
+end
+
+local EN = {
+  ["Kaybedenleri temizle"] = "Clear losses", ["%d kayıp listeden silinecek, emin misin?"] = "%d losses will be removed. Are you sure?",
+  ["Verilen puanlar korunur."] = "Points already given are kept.", ["Dikkat: %d kaybın puanı verilmedi, puansız silinecek!"] = "Careful: %d losses have no points yet and will be removed without them!",
+  ["Sonuç: "] = "Result: ", ["Sonuç (eşitlik): "] = "Result (tie): ",
+  ["verildi"] = "given", ["Hepsine ver (%d)"] = "Give to all (%d)", ["+%d ver"] = "Give +%d",
+  ["%d kayıp, %d kişi, %d puan bekliyor"] = "%d losses, %d players, %d awaiting points",
+  ["Kaybedenler"] = "SR Losses", ["Loot Puanı"] = "Loot Points", ["Puan"] = "Points", ["Loot Puanı: %d"] = "Loot Points: %d",
+  ["Puanı olan kimse yok"] = "Nobody has points", ["%d kişi"] = "%d players", ["Son değişiklik"] = "Last change",
+  ["SR Kaybedenler"] = "SR Losses", ["Raid Özeti"] = "Raid Summary", ["Kazanan"] = "Winner", ["Roll"] = "Roll",
+ ["Kayıp yok"] = "No losses recorded",
+  ["Bir raid seç, listesi Excel biçiminde açılır"] = "Pick a raid to open its list in the Excel format", ["%d item"] = "%d items",
+  [" (%d sn)"] = " (%d s)", ["Roll kapandı"] = "Roll closed", ["Herkes attı, roll kapandı"] = "Everyone rolled, roll closed",
+  ["Süre %d saniye uzadı"] = "%d more seconds", ["kapandı"] = "closed", ["geç kaldı"] = "too late", ["+10 sn"] = "+10 s",
+  ["Roll süresi (saniye)"] = "Roll time (seconds)", ["Süresiz"] = "No limit",
+  ["Defterdar: defterden silindi: %s - [%s]"] = "Defterdar: deleted: %s - [%s]",
+  ["Veri yok"] = "No data",
+  ["Bu filtrelere uyan kayıt yok"] = "No records match these filters",
+  ["Roll: %s"] = "Roll: %s",
+  ["bekleniyor"] = "waiting",
+  ["henüz roll yok"] = "no rolls yet",
+  ["%d geçersiz roll"] = "%d invalid rolls",
+  ["Ver"] = "Give",
+  ["Eşitlik rollu"] = "Tie roll",
+  ["  (eşit)"] = "  (tie)",
+  ["SR yok"] = "no SR",
+  ["1-100 değil"] = "not 1-100",
+  ["ikinci roll"] = "second roll",
+  ["grupta yok"] = "not in group",
+  ["bu itemi aldı"] = "already won this item",
+  ["eşitlikte değil"] = "not in the tie",
+  ["%s - eşitlik: %s - tekrar roll atın"] = "%s - tie: %s - please roll again",
+  ["Item ver"] = "Give item",
+  ["%s bu kişiye verilsin mi?"] = "Give %s to this player?",
+  ["Defterdar: önce cesedi açıp loot penceresini aç"] = "Defterdar: open the corpse first so the loot window is up",
+  ["Defterdar: %s aday listesinde yok, uzakta ya da çevrimdışı olabilir"] = "Defterdar: %s is not an eligible candidate, maybe too far away or offline",
+  ["Defterdar: bu grupta Master Loot kullanılamıyor, itemi oyunun menüsünden ver"] = "Defterdar: Master Loot is not available here, hand the item out with the game's own menu",
+  ["%s - SR (%d): %s - roll atın"] = "%s - SR (%d): %s - please roll",
+  ["%s - SR: %s"] = "%s - SR: %s",
+  ["%s - SR yok, MS roll atın"] = "%s - no SR, roll for MS",
+  ["%s - MS roll atın"] = "%s - roll for MS",
+  ["%s - MS yok, OS roll atın"] = "%s - no MS, roll for OS",
+  ["Defterdar: şu an sohbete yazılamıyor, savaş bitince tekrar dene"] = "Defterdar: chat is locked right now, try again after the fight",
+  ["SR'li itemleri otomatik duyur (Raid Lideriyken)"] = "Announce reserved items automatically (as raid leader)",
+  [" (grupta yok)"] = " (not in group)",
+  ["Listeyi aktar"] = "Import",
+  ["Listeyi sil"] = "Clear list",
+  ["softres.it > Gargul Export metnini Ctrl+V ile yapıştır"] = "Paste the softres.it > Gargul Export text with Ctrl+V",
+  ["Liste okunamadı: Gargul ya da CSV metnini aynen yapıştır"] = "Could not read the list: paste the Gargul or CSV text as is",
+  ["%d oyuncu, %d reserve - %s"] = "%d players, %d reserves - %s",
+  ["  |  gruptaki %d kişiden %d eşleşti"] = "  |  %d in group, %d matched",
+  ["Liste 24 saati geçti, yenisini yapıştır"] = "List is older than 24 hours, paste a new one",
+  ["Düşen itemler"] = "Dropped items",
+  ["reserve yok"] = "no reserves",
+  [" (daha önce aldı)"] = " (already got it)",
+  ["Hard reserve"] = "Hard reserve",
+  ["%s: rütbesi %s altında, eklenmedi"] = "%s: rank is below %s, not added",
+  ["  (rütbe yetersiz)"] = "  (rank too low)", ["rütbesi yetersiz"] = "rank too low",
+  ["Son değiştiren: "] = "Last changed by: ", ["son değiştiren: "] = "last changed by: ",
+  ["Defterdar: %s, %s - [%s] kaydını defterden sildi"] = "Defterdar: %s deleted the record %s - [%s]",
+  ["Önce bir guild'de olmalısın"] = "You need to be in a guild first",
+  ["Guild listesi yükleniyor, birazdan tekrar dene"] = "Guild list is still loading, try again shortly",
+  ["%s guild'de bulunamadı, eklenmedi"] = "%s is not in the guild, not added",
+  ["  (guild'de yok)"] = "  (not in guild)",
+  ["Tür seç"] = "Choose type",
+  ["Sonra"] = "Later",
+  ["Loot düşünce tür sor (SR, MS, OS, DE)"] = "Ask for type when loot drops (SR, MS, OS, DE)",
+  ["Türsüz: %d"] = "No type: %d",
+  ["Tümünü göster"] = "Show all",
+  ["Geri al: %s - %s"] = "Undo: %s - %s",
+  ["Kuyrukta bekleyen: %d"] = "Waiting in queue: %d",
+  ["Ayarlar'dan officer ekle"] = "Add officers in Settings",
+  ["guild'de bulunamadı"] = "not found in guild",
+  ["çevrimdışı"] = "offline",
+  ["çevrimiçi"] = "online",
+  ["henüz yanıt yok"] = "no reply yet",
+  ["son yanıt: "] = "last reply: ",
+  ["az önce"] = "just now",
+  ["%d dk önce"] = "%d min ago",
+  ["%d saat önce"] = "%d h ago",
+  ["%d gün önce"] = "%d days ago",
+  ["Defterdar: TEST AÇIK - yeşil ve üstü her loot kaydedilir"] = "Defterdar: TEST ON - all loot of green quality or better is logged",
+  ["Defterdar: test kapalı"] = "Defterdar: test off",
+  ["Kayıt: |cffff5555Kapalı|r"] = "Logging: |cffff5555Off|r",
+  ["Kayıt: |cff55dd55Açık|r"] = "Logging: |cff55dd55On|r",
+  ["Açık"] = "On",
+  ["Kapalı"] = "Off",
+  ["Ocak"] = "January",
+  ["Şubat"] = "February",
+  ["Mart"] = "March",
+  ["Nisan"] = "April",
+  ["Mayıs"] = "May",
+  ["Haziran"] = "June",
+  ["Temmuz"] = "July",
+  ["Ağustos"] = "August",
+  ["Eylül"] = "September",
+  ["Ekim"] = "October",
+  ["Kasım"] = "November",
+  ["Aralık"] = "December",
+  ["Pt"] = "Mo",
+  ["Sa"] = "Tu",
+  ["Ça"] = "We",
+  ["Pe"] = "Th",
+  ["Cu"] = "Fr",
+  ["Ct"] = "Sa",
+  ["Pz"] = "Su",
+  ["Toplam"] = "Total",
+  ["Etiketsiz"] = "Untagged",
+  ["Son loot: "] = "Last loot: ",
+  ["Yedek"] = "Backup",
+  ["Yedek Al"] = "Create backup",
+  ["Yedekten Yükle"] = "Restore",
+  ["%d kayıt - Ctrl+C ile kopyalayıp bir dosyaya kaydet"] = "%d records - copy with Ctrl+C and save to a file",
+  ["%d satır okundu, %d yeni, %d geri geldi, %d hatalı"] = "%d lines read, %d new, %d restored, %d invalid",
+  ["Yedeği Ctrl+V ile yapıştırıp Yedekten Yükle'ye bas"] = "Paste your backup with Ctrl+V, then press Restore",
+  ["Ekle"] = "Add",
+  ["Raid Item Geçmişi"] = "Raid Item History", ["Tema"] = "Theme", ["Klasik"] = "Classic", ["Modern"] = "Modern",
+  ["Ara (Karakter Adı veya Item)"] = "Search (character or item)",
+  ["Senkron"] = "Sync", ["Senkron et"] = "Sync",
+  ["Kaydı sil"] = "Delete record",
+  ["Bu kayıt silinecek, emin misin?"] = "This record will be deleted. Are you sure?",
+  ["Evet"] = "Yes",
+  ["Hayır"] = "No",
+  ["Dışa aktar"] = "Export",
+  ["Ctrl+C ile kopyala (Ctrl+A hepsini seçer)"] = "Copy with Ctrl+C (Ctrl+A selects all)",
+  ["Başlangıç"] = "From",
+  ["Bitiş"] = "To",
+  ["Karakter"] = "Character",
+  ["Tarih"] = "Date",
+  ["Tür"] = "Type",
+  ["Raid Lideri"] = "Raid Leader",
+  ["Tıkla: oyuncu özeti"] = "Click: player summary",
+  ["Değiştir"] = "Edit",
+  ["Sil"] = "Delete",
+  ["Kaydı düzenle"] = "Edit record",
+  ["Kayıt Ekle"] = "Add record",
+  ["+ Kayıt Ekle"] = "+ Add record",
+  ["Karakter Adı-Soyadı"] = "Character Name",
+  ["Item Adı / ID"] = "Item Name / ID",
+  ["Tarih (yeni kayıt)"] = "Date (new record)",
+  ["Tür seçmelisin"] = "Choose a type",
+  ["Defterdar: oyuncu ve item gerekli"] = "Defterdar: character and item are required",
+  ["Kaydet"] = "Save",
+  ["Vazgeç"] = "Cancel",
+  ["Tüm Raidler"] = "All raids",
+  ["Temizle"] = "Clear",
+  ["Tarih gg.aa.yyyy şeklinde olmalı"] = "Date must be dd.mm.yyyy",
+  ["%d Kayıt"] = "%d records",
+  ["  |  %d-%d arası"] = "  |  showing %d-%d",
+  ["Son 5 gün"] = "Last 5 days",
+  ["Son 3 gün"] = "Last 3 days",
+  ["Tümü"] = "All",
+  ["Ayarlar"] = "Settings",
+  ["Minimap Butonu"] = "Minimap button",
+  ["Item Tooltip'inde daha önce alanları göster"] = "Show previous winners in item tooltips",
+  ["Item Tooltip'inde gösterilecek kayıt sayısı"] = "Number of records shown in item tooltips",
+  ["Minimap butonu kapalıyken /defterdar ile açabilirsin."] = "With the minimap button hidden, open with /defterdar.",
+  ["Raid Liderleri (Karakter Adı ve Soyadı)"] = "Raid leaders (character first and last name)",
+  ["Yoksayılan Item (ID veya Item Link)"] = "Ignored items (ID or item link)",
+  ["Yedek Al / Yedekten Yükle"] = "Backup / restore",
+  ["alanlar"] = "looted by",
+  ["Tıkla: aç / kapat"] = "Click: open / close",
+  ["Sağ tık: kayıt aç / kapat"] = "Right click: logging on / off",
+  ["Defterdar: loot kaydı KAPALI, açmak için /defterdar"] = "Defterdar: loot logging is OFF, type /defterdar to turn it on",
+  ["Defterdar liderleri: "] = "Defterdar leaders: ",
+  ["Dil"] = "Language",
+}
+
+local function T(text)
+  return (DefterdarAyar and DefterdarAyar.dil == "en" and EN[text]) or text
+end
+
+-- lideri guild listesinde arar; buyuk/kucuk harf farkini duzeltir, sorun varsa mesaj doner
+local function addLeader(name)
+  if not IsInGuild() then return T("Önce bir guild'de olmalısın") end
+  local count = GetNumGuildMembers()
+  if count == 0 then return T("Guild listesi yükleniyor, birazdan tekrar dene") end
+  for k = 1, count do
+    local full = GetGuildRosterInfo(k)
+    local short = full and shortName(full)
+    if short and short:lower() == shortName(name):lower() then
+      if blocked(short) then
+        return string.format(T("%s: rütbesi %s altında, eklenmedi"), short, OFFICER)
+      end
+      LIDERLER[short] = true
+      return
+    end
+  end
+  return string.format(T("%s guild'de bulunamadı, eklenmedi"), name)
+end
+
+local win, refresh, mini, recordButton
+local lastStage = {}   -- item -> { son duyurulan asama, zaman }
+local given = {}       -- item -> { "Ver" ile verilen kisi, asama, zaman }
+local setLanguage, setTheme, openSettings, linkHooked, ask, drawAsk, dropTaken
+local deleted = {}   -- bu oturumda silinenler (geri al)
+local testMode = false   -- /defterdar test ; kaydedilmez, /reload ile kapanir
+
+local function recordState()
+  return T(DefterdarKapali and "Kayıt: |cffff5555Kapalı|r" or "Kayıt: |cff55dd55Açık|r")
+end
+
+-- menu butonu ve minimap sag tik ayni ayari degistirir (kaydedilir)
+local function toggleRecording()
+  DefterdarKapali = not DefterdarKapali
+  if recordButton then recordButton:SetText(recordState()) end
+  print("Defterdar: loot " .. recordState())
+end
+
+-- uid, t=drop zamani, u=son degisiklik, d=silindi, m=elle eklendi,
+-- i=item ID, op=ilk alan, p=su anki alan, r=raid, l=raid lideri, k=tur, n=item adi, b=son degistiren,
+-- s=SR'da kaybedenler "Ad=roll;Ad=roll+puan@verildi" ; senkronda ayri mesajla gider
+-- sep: senkronda sekme, yedekte ^
+local function encode(e, sep)
+  local parts = { "R", e.uid, e.t, e.u, e.d, e.m, e.i, e.op, e.p, e.r or "-", e.l or "-", e.k or "-", e.n, e.b or "-" }
+  if sep == "^" then parts[15] = e.s or "" end
+  for k, v in ipairs(parts) do parts[k] = tostring(v):gsub("[%^\t\r\n]", " ") end
+  return table.concat(parts, sep)
+end
+
+local function decode(text, sep)
+  local esc = sep == "^" and "%^" or sep
+  local a = {}
+  for part in (text .. sep):gmatch("([^" .. esc .. "]*)" .. esc) do a[#a + 1] = part end
+  if #a < 13 or #a > 15 or a[1] ~= "R" or a[2] == "" or a[9] == "" or a[13] == "" then return end
+  local r = { uid = a[2], t = tonumber(a[3]), u = tonumber(a[4]), d = tonumber(a[5]), m = tonumber(a[6]),
+    i = tonumber(a[7]), op = a[8], p = a[9], r = a[10], l = a[11], k = a[12], n = a[13], b = a[14] or "-",
+    s = a[15] ~= "" and a[15] or nil }
+  if r.t and r.u and r.d and r.m and r.i then return r end
+end
+
+local function pack(e)
+  return encode(e, "\t")
+end
+
+-- yoksayilan item'ler: anahtar item ID ya da kucuk harfli ad
+local function ignored(id, name)
+  return DefterdarYoksay[tostring(id)] or DefterdarYoksay[name:lower()]
+end
+
+-- ---------- Soft reserve listesi (softres.it) ----------
+local SR_OMUR = 24 * 3600   -- eski raidin listesi yanlis isaretlemesin
+
+local function nameKey(name)
+  return (name:lower():gsub("[%s%-']", ""))
+end
+
+local function srActive()
+  return DefterdarSR and GetServerTime() - DefterdarSR.t < SR_OMUR
+end
+
+-- "Death Knight" -> DEATHKNIGHT ; bilinmeyen sinif nil
+local function classToken(class)
+  local token = type(class) == "string" and class:upper():gsub("[%s_%-]", "")
+  return token and RAID_CLASS_COLORS[token] and token or nil
+end
+
+-- gruptakilerin adlari ; ikinci deger ad -> sinif
+local function groupNames()
+  local out, classes = {}, {}
+  local unit = IsInRaid() and "raid" or "party"
+  for k = 1, GetNumGroupMembers() do
+    local name = unitName(unit .. k)
+    if name then
+      out[#out + 1] = name
+      local _, class = UnitClass(unit .. k)
+      if class and not (issecretvalue and issecretvalue(class)) then classes[name] = classToken(class) end
+    end
+  end
+  if unit == "party" then
+    local name, _, class = me(), UnitClass("player")
+    out[#out + 1] = name
+    classes[name] = classToken(class)
+  end
+  return out, classes
+end
+
+local function tint(name, token)
+  local color = token and RAID_CLASS_COLORS[token]
+  if not color then return name end
+  return string.format("|cff%02x%02x%02x%s|r", color.r * 255, color.g * 255, color.b * 255, name)
+end
+
+-- ad -> sinif: guild listesi (cevrimdisilar dahil) ve grup; 30 saniyede bir tazelenir
+local classCache, classAt = {}, nil
+
+-- ismi sinif renginde dondurur; sinif bilinmiyorsa oldugu gibi
+local function painted(name)
+  if not classAt or GetTime() - classAt > 30 then
+    -- guild listesi henuz gelmediyse sonraki cagride tekrar dene
+    if GetNumGuildMembers() > 0 or not IsInGuild() then classAt = GetTime() end
+    for k = 1, GetNumGuildMembers() do
+      local full, _, _, _, _, _, _, _, _, _, class = GetGuildRosterInfo(k)
+      if full then classCache[nameKey(shortName(full))] = classToken(class) end
+    end
+    local _, classes = groupNames()
+    for who, class in pairs(classes) do classCache[nameKey(who)] = class end
+  end
+  local key = nameKey(name)
+  return tint(name, classCache[key] or (DefterdarSR and DefterdarSR.classes and DefterdarSR.classes[key]))
+end
+
+-- yalnizca ad yazan mesajlarda gruptaki tek "Ad Soyad" bulunur
+local function identity(raw)
+  local name = shortName(raw)
+  if name:find(" ", 1, true) then return name end
+  local match
+  for _, full in ipairs((groupNames())) do
+    if full:lower():match("^%S+") == name:lower() then
+      if match then return name end   -- ayni adli iki kisi: belirsiz
+      match = full
+    end
+  end
+  return match or name
+end
+
+-- listedeki anahtar: tam ad; sitede soyad yazilmadiysa ve grupta o adla tek kisi varsa ilk ad
+local function srKey(player, group)
+  local full = nameKey(player)
+  if DefterdarSR.names[full] then return full end
+  local first = nameKey(player:match("^%S+") or player)
+  if not DefterdarSR.names[first] then return end
+  local same = 0
+  for _, name in ipairs(group or groupNames()) do
+    if nameKey(name:match("^%S+") or name) == first then same = same + 1 end
+  end
+  return same == 1 and first or nil
+end
+
+local function reserved(player, id)
+  local who = srActive() and DefterdarSR.items[id]
+  local key = who and srKey(player)
+  return key and who[key]
+end
+
+local function splitCSV(line)
+  local out = {}
+  line = line .. ","
+  local at = 1
+  while at <= #line do
+    local value, stop
+    if line:sub(at, at) == '"' then
+      value, stop = line:match('^"(.-)"%s*,()', at)
+    end
+    if not stop then value, stop = line:match("^([^,]*),()", at) end
+    out[#out + 1] = strtrim(value)
+    at = stop
+  end
+  return out
+end
+
+-- "Gargul Export" (base64 + zlib + JSON) ya da CSV / Weakaura (ItemId ve Name sutunlari)
+local function importSR(text)
+  text = strtrim(text)
+  local new = { t = GetServerTime(), names = {}, classes = {}, items = {}, hard = {}, players = 0, count = 0 }
+  local function add(name, id, class)
+    id = tonumber(id)
+    name = type(name) == "string" and strtrim(name) or ""
+    if not id or id <= 0 or name == "" then return end
+    local key = nameKey(name)
+    if not new.names[key] then new.names[key] = name new.players = new.players + 1 end
+    new.classes[key] = new.classes[key] or classToken(class)
+    new.items[id] = new.items[id] or {}
+    if not new.items[id][key] then new.items[id][key] = true new.count = new.count + 1 end
+  end
+  if text:find(",", 1, true) then
+    local nameCol, idCol, classCol
+    for line in text:gmatch("[^\r\n]+") do
+      local cols = splitCSV(line)
+      if not nameCol then
+        for k, v in ipairs(cols) do
+          v = v:lower():gsub("[%s_]", "")
+          if v == "name" then nameCol = k elseif v == "itemid" then idCol = k elseif v == "class" then classCol = k end
+        end
+        if not (nameCol and idCol) then return false end
+      else
+        add(cols[nameCol], cols[idCol], classCol and cols[classCol])
+      end
+    end
+  else
+    local ok, data = pcall(function()
+      local packed = C_EncodingUtil.DecodeBase64((text:gsub("%s", "")))
+      return C_EncodingUtil.DeserializeJSON(C_EncodingUtil.DecompressString(packed, Enum.CompressionMethod.Zlib))
+    end)
+    if not ok or type(data) ~= "table" or type(data.softreserves) ~= "table" then return false end
+    for _, entry in pairs(data.softreserves) do
+      if type(entry) == "table" and type(entry.items) == "table" then
+        for _, it in pairs(entry.items) do add(entry.name, type(it) == "table" and it.id or it, entry.class) end
+      end
+    end
+    for _, entry in pairs(type(data.hardreserves) == "table" and data.hardreserves or {}) do
+      local id = type(entry) == "table" and tonumber(entry.id)
+      if id and id > 0 then new.hard[id] = type(entry["for"]) == "string" and entry["for"] or "" end
+    end
+  end
+  if new.count == 0 and not next(new.hard) then return false end
+  DefterdarSR = new
+  return true
+end
+
+-- ---------- Loot puani ----------
+-- Puan kendiliginden verilmez: Kaybedenler'de "+5 ver" denince kayba "@zaman" eklenir.
+-- toplam = son elle ayar (k = "LP" kaydi, n = deger) + sonradan verilen kayiplar ; SR ile item almak sifirlar
+-- raid gecesi: 06:00'dan once dusen item onceki gunun raidine sayilir (21:00 - 02:00 tek raid)
+local function nightOf(t)
+  return date("%Y%m%d", t - 6 * 3600)
+end
+
+-- handle(ad, roll, puan, verilme zamani ya da nil)
+local function eachLoss(e, handle)
+  for name, value, bonus, given in (e.s or ""):gmatch("([^=;]+)=(%d+)%+?(%d*)@?(%d*)") do
+    if tonumber(value) > 0 then handle(name, tonumber(value), tonumber(bonus) or 0, tonumber(given)) end
+  end
+end
+
+-- kisi -> SR ile aldigi son item'in zamani
+local function lastWins()
+  local out = {}
+  for _, e in ipairs(DefterdarKayitlar) do
+    if e.d == 0 and e.k == "SR" then
+      local key = nameKey(e.p)
+      out[key] = math.max(out[key] or 0, e.t)
+    end
+  end
+  return out
+end
+
+-- raid, night: verilirse o raiddeki kayiplar sayilmaz (puan bir sonraki raidde gecer)
+local function lootPoints(raid, night)
+  local wins, out = lastWins(), {}
+  local function at(name, t)
+    local key = nameKey(name)
+    out[key] = out[key] or { p = name, points = 0, t = t, set = 0 }
+    return out[key]
+  end
+  for _, e in ipairs(DefterdarKayitlar) do
+    if e.d == 0 and e.k == "LP" and e.t > (wins[nameKey(e.p)] or 0) then
+      local one = at(e.p, e.t)
+      -- s: raid surerken temizlendiyse o raidde gecerli olan puan (yenisi sonraki raidde baslar)
+      local tonight = raid and e.r == raid and nightOf(e.t) == night and tonumber(e.s)
+      if e.t >= one.set then one.set, one.points, one.t = e.t, tonight or tonumber(e.n) or 0, e.t end
+    end
+  end
+  for _, e in ipairs(DefterdarKayitlar) do
+    if e.d == 0 and e.k ~= "LP" and not (raid and e.r == raid and nightOf(e.t) == night) then
+      eachLoss(e, function(name, _, _, given)
+        if not given or e.t <= (wins[nameKey(name)] or 0) then return end
+        local one = at(name, given)
+        if given > one.set then one.points, one.t = one.points + PUAN, math.max(one.t, given) end
+      end)
+    end
+  end
+  return out
+end
+
+-- su an icinde olunan raidde roll'a eklenecek puan
+local function bonusOf(name, all)
+  all = all or lootPoints((GetInstanceInfo()), nightOf(GetServerTime()))
+  local one = all[nameKey(name)]
+  return one and one.points or 0
+end
+
+-- item'i reserve edenler sinif renginde: once oyundaki, yoksa sitedeki sinif ; donen: tek satir yazi, kisi sayisi, satir satir liste
+local function reservers(id)
+  if not srActive() then return "", 0, {} end
+  local hard = DefterdarSR.hard[id]
+  local group, classes = groupNames()
+  local present, had, class = {}, {}, {}
+  for _, name in ipairs(group) do
+    local key = srKey(name, group)
+    if key then present[key], class[key] = true, classes[name] end
+  end
+  for _, e in ipairs(DefterdarKayitlar) do
+    if e.i == id and e.d == 0 and e.k ~= "DE" then   -- parcalanan item alinmis sayilmaz
+      local key = srKey(e.p, group)
+      if key then had[key] = true end
+    end
+  end
+  local out = {}
+  local points = lootPoints((GetInstanceInfo()), nightOf(GetServerTime()))
+  for key in pairs(DefterdarSR.items[id] or {}) do
+    local token = class[key] or (DefterdarSR.classes and DefterdarSR.classes[key])
+    local name = tint(DefterdarSR.names[key], token)
+    local bonus = bonusOf(DefterdarSR.names[key], points)
+    if bonus > 0 then name = name .. " |cff55dd55+" .. bonus .. "|r" end
+    if had[key] then name = name .. "|cffffaa33" .. T(" (daha önce aldı)") .. "|r" end
+    if #group > 1 and not present[key] then name = name .. "|cff7a8090" .. T(" (grupta yok)") .. "|r" end
+    out[#out + 1] = { key = key, name = name }
+  end
+  table.sort(out, function(a, b) return a.key < b.key end)
+  local names = {}
+  for k, one in ipairs(out) do names[k] = one.name end
+  local text = table.concat(names, ", ")
+  if hard then
+    local line = "|cffff5555" .. T("Hard reserve") .. (hard ~= "" and ": " .. hard or "") .. "|r"
+    text = line .. (text ~= "" and "  " .. text or "")
+    table.insert(names, 1, line)
+  end
+  return text, #out, names
+end
+
+local function find(r)
+  for _, e in ipairs(DefterdarKayitlar) do
+    if e.uid == r.uid then return e end
+  end
+  if r.m == 1 then return end
+  -- iki liderin ayni dropu ayri ayri kaydetmesi
+  for _, e in ipairs(DefterdarKayitlar) do
+    if e.m == 0 and e.op == r.op and e.i == r.i and math.abs(e.t - r.t) < 120 then return e end
+  end
+end
+
+-- baska bir officer kayit silince haber ver (dakikada en fazla 5 satir)
+local noticeAt, notices = 0, 0
+local function noticeDelete(r)
+  if GetServerTime() - noticeAt > 60 then noticeAt, notices = GetServerTime(), 0 end
+  notices = notices + 1
+  if notices <= 5 then
+    print(string.format(T("Defterdar: %s, %s - [%s] kaydını defterden sildi"), r.b or "-", r.p, r.n))
+  end
+end
+
+local function merge(r)
+  local e = find(r)
+  if not e then
+    table.insert(DefterdarKayitlar, r)
+  else
+    local uid = e.uid < r.uid and e.uid or r.uid
+    -- secilmis tur, "-" ile ezilmez
+    local tag = e.k or "-"
+    if r.k ~= "-" and (tag == "-" or r.u > e.u) then tag = r.k end
+    if r.u > e.u then
+      if e.d == 0 and r.d == 1 then noticeDelete(r) end
+      for k, v in pairs(r) do e[k] = v end
+    end
+    e.uid, e.k = uid, tag
+  end
+  if refresh then refresh() end
+  drawAsk()
+end
+
+-- bir addon mesaji en fazla 255 bayt: kaybedenler parcalara bolunur
+local function pushLosers(e, to)
+  if not e.s then return end
+  local total = math.max(1, math.ceil(#e.s / 110))
+  for k = 1, total do
+    push(table.concat({ "S", e.uid, e.t, e.u, e.i, e.op, k .. "/" .. total, e.s:sub((k - 1) * 110 + 1, k * 110) }, "\t"), to)
+  end
+end
+
+local parts = {}   -- gelen parcalar: kayit -> { ... }
+
+local function receiveLosers(sender, msg)
+  local uid, t, u, id, op, k, total, text = msg:match("^S\t([^\t]*)\t(%d+)\t(%d+)\t(%d+)\t([^\t]*)\t(%d+)/(%d+)\t(.*)$")
+  if not uid then return end
+  k, total, u = tonumber(k), tonumber(total), tonumber(u)
+  local key = sender .. uid .. u
+  parts[key] = parts[key] or {}
+  parts[key][k] = text
+  for n = 1, total do if not parts[key][n] then return end end
+  local whole = table.concat(parts[key])
+  parts[key] = nil
+  local e = find({ uid = uid, t = tonumber(t), i = tonumber(id), op = op, m = 0 })
+  if e and (not e.s or u >= e.u) then
+    e.s = whole
+    if refresh then refresh() end
+  end
+end
+
+local function publish(e)
+  push(pack(e))
+  pushLosers(e)
+  if refresh then refresh() end
+  drawAsk()
+end
+
+local function leader()
+  for k = 1, GetNumGroupMembers() do
+    if UnitIsGroupLeader("raid" .. k) then return unitName("raid" .. k) end
+  end
+end
+
+local function create(t, id, player, name, manual, raid, lead, tag)
+  local e = { uid = me() .. "-" .. t .. "-" .. math.random(100000),
+    t = t, u = t, d = 0, m = manual, i = id, op = player, p = player, n = name, r = raid or "-", l = lead or "-", k = tag or "-", b = me() }
+  if manual == 0 then
+    local old = find(e)   -- diger officer'in kaydi once gelmis olabilir
+    if old then
+      if (old.k or "-") == "-" and e.k ~= "-" then
+        old.k, old.b = e.k, e.b
+        old.u = math.max(GetServerTime(), old.u + 1)
+        publish(old)
+      end
+      return old
+    end
+  end
+  table.insert(DefterdarKayitlar, e)
+  publish(e)
+  return e
+end
+
+local function change(e)
+  e.u = math.max(GetServerTime(), e.u + 1)
+  e.b = me()
+  publish(e)
+end
+
+local function sendHistory(to)
+  for _, e in ipairs(DefterdarKayitlar) do
+    if e.u > GetServerTime() - GECMIS then
+      push(pack(e), to)
+      pushLosers(e, to)
+    end
+  end
+end
+
+local function sync()
+  push("Q")
+  sendHistory()
+end
+
+C_Timer.NewTicker(1.1, function()
+  if not queue[1] then return end
+  if IsInGuild() and GetNumGuildMembers() == 0 then return end   -- guild listesi henuz gelmedi
+  -- cevrimdisi olanlarin mesajlarini tek seferde at: giris yapinca gecmisi kendileri ister
+  local known = {}
+  while queue[1] do
+    local name = queue[1][2]
+    if known[name] == nil then known[name] = target(name) or false end
+    if known[name] then break end
+    dequeue()
+  end
+  local m = queue[1]
+  if not m then return end
+  local to = known[m[2]]
+  local r = C_ChatInfo.SendAddonMessage(PREFIX, m[1], "WHISPER", to)
+  if r == true or r == 0 then dequeue() end
+end)
+
+C_Timer.NewTicker(15, function()
+  if IsInGuild() then C_GuildInfo.GuildRoster() end
+end)
+
+-- loot'u yoneten: raidde yalnizca raid lideri (parti ve tek basina testte herkes)
+local function inCharge()
+  return not IsInRaid() or UnitIsGroupLeader("player")
+end
+
+local function onLoot(msg, player)
+  if issecretvalue and (issecretvalue(msg) or issecretvalue(player)) then return end
+  -- sadece kayit aciksa, raid grubunda ve raid instance icindeyken
+  if DefterdarKapali or not player or player == "" then return end
+  if not testMode and (not IsInRaid() or select(2, IsInInstance()) ~= "raid") then return end
+  local link = msg:match("(|c.-|Hitem:.-|h|r)")
+  if not link then return end
+  local quality = C_Item.GetItemQualityByID(link)
+  local id, name = tonumber(link:match("item:(%d+)")), link:match("%[(.-)%]")
+  local onList = srActive() and (DefterdarSR.items[id] or DefterdarSR.hard[id])
+  if not quality or (quality < (testMode and 2 or MIN_KALITE) and not onList) then return end
+  player = identity(player)
+  local losers = dropTaken(id, player)
+  if ignored(id, name) then return end
+  -- "Ver" ile verildiyse asama kesin ; yoksa once reserve, sonra son 10 dakikadaki MS duyurusu
+  -- OS'de sorulur: item oyunun menusunden DE icin verilmis olabilir
+  local gave, stage, tag = given[id], lastStage[id], nil
+  if gave and gave[1] == nameKey(player) and GetTime() - gave[3] < 120 then
+    tag, given[id] = gave[2], nil
+  elseif reserved(player, id) then
+    tag = "SR"
+  elseif stage and stage[1] == "MS" and GetTime() - stage[2] < 600 then
+    tag = "MS"
+  end
+  lastStage[id] = nil   -- sonraki kopya kendi duyurusunu bekler
+  local e = create(GetServerTime(), id, player, name, 0, (GetInstanceInfo()), leader(), tag)
+  if losers and not e.s then
+    e.s = losers
+    change(e)
+  end
+  if DefterdarAyar.sor and inCharge() and (e.k or "-") == "-" and e.d == 0 then ask(e) end
+end
+
+local function onSync(msg, channel, sender)
+  if issecretvalue and (issecretvalue(msg) or issecretvalue(sender)) then return end
+  sender = shortName(sender)
+  if channel ~= "WHISPER" or not LIDERLER[sender] or sender == me() then return end
+  if blocked(sender) then return end
+  heard[sender] = GetTime()
+  DefterdarAyar.son[sender] = GetServerTime()
+  if msg == "P" then return end   -- "buradayim" yaniti
+  if msg == "Q" then
+    enqueue("P", sender, true)
+    if GetTime() - (lastRequest[sender] or -999) > 60 then
+      lastRequest[sender] = GetTime()
+      sendHistory(sender)
+    end
+    return
+  end
+  if msg:sub(1, 2) == "S\t" then receiveLosers(sender, msg) return end
+  local r = decode(msg, "\t")
+  if not r then return end
+  if r.m == 0 and ignored(r.i, r.n) and not find(r) then return end
+  merge(r)
+end
+
+-- ---------- Pencere ----------
+-- ---------- Temalar (renkleri buradan degistir) ----------
+-- alt: varsa renk yukaridan asagi buna dogru gecer
+-- uzeri: fare butonun ustundeyken ; cerceve: buton kenari ; kalin: pencere kenari
+local TEMALAR = {
+  klasik = {
+    zemin = { 0.115, 0.09, 0.07, 0.97, alt = { 0.07, 0.055, 0.043, 0.97 } },
+    baslik = { 0.23, 0.17, 0.10, 1, alt = { 0.14, 0.10, 0.06, 1 } },
+    kutu = { 0.04, 0.03, 0.024, 1 }, cizgi = { 0.36, 0.28, 0.16, 1 }, kenar = { 0.55, 0.43, 0.24, 1 }, kalin = 2,
+    vurgu = { 1, 0.82, 0, 1 }, serit = { 0.65, 0.51, 0.25, 1 },
+    buton = { 0.29, 0.21, 0.125, 1, alt = { 0.17, 0.12, 0.07, 1 } }, cerceve = { 0.50, 0.40, 0.23, 1 },
+    uzeri = { 0.45, 0.33, 0.17, 1, alt = { 0.30, 0.21, 0.11, 1 } },
+    sil = { 0.50, 0.14, 0.10, 1, alt = { 0.30, 0.07, 0.05, 1 } },
+    silUzeri = { 0.68, 0.20, 0.14, 1, alt = { 0.45, 0.11, 0.08, 1 } },
+    soluk = { 0.73, 0.65, 0.49 }, satir = { 1, 0.82, 0 }, parla = { 1, 0.82, 0, 0.16 },
+    carpi = { 1, 0.82, 0, 1 }, butonYazi = "GameFontNormalSmall", baslikYazi = "GameFontNormal",
+    hexVurgu = "|cffffd100", hexSoluk = "|cffb9a57c", hexAlt = "|cffe8dcc0",
+  },
+  modern = {
+    zemin = { 0.06, 0.07, 0.09, 0.97 }, baslik = { 0.10, 0.11, 0.15, 1 },
+    kutu = { 0.12, 0.13, 0.17, 1 }, cizgi = { 0.22, 0.24, 0.30, 1 }, kenar = { 0.22, 0.24, 0.30, 1 }, kalin = 1,
+    vurgu = { 0.30, 0.56, 0.96, 1 }, serit = { 0.30, 0.56, 0.96, 1 },
+    buton = { 0.17, 0.19, 0.25, 1 }, uzeri = { 0.30, 0.56, 0.96, 1 },
+    sil = { 0.45, 0.16, 0.18, 1 }, silUzeri = { 0.70, 0.22, 0.24, 1 },
+    soluk = { 0.60, 0.64, 0.72 }, satir = { 1, 1, 1 }, parla = { 0.30, 0.56, 0.96, 0.22 },
+    carpi = { 0.85, 0.88, 0.94, 1 }, butonYazi = "GameFontHighlightSmall", baslikYazi = "GameFontHighlight",
+    hexVurgu = "|cff4d8ff5", hexSoluk = "|cff99a3b8", hexAlt = "|cff4d8ff5",
+  },
+}
+local RENK = TEMALAR.klasik
+
+local function paint(t, color)
+  if color.alt and t.SetGradient and CreateColor then
+    t:SetColorTexture(1, 1, 1, 1)
+    t:SetGradient("VERTICAL", CreateColor(unpack(color.alt)), CreateColor(unpack(color)))
+  else
+    t:SetColorTexture(unpack(color))
+  end
+end
+
+local function fill(parent, color, layer)
+  local t = parent:CreateTexture(nil, layer or "BACKGROUND")
+  paint(t, color)
+  t:SetAllPoints()
+  return t
+end
+
+-- ana listenin ustune acilabilen her sey: fare bunlardayken alttaki satir parlamaz
+local overlays = {}
+
+local function covered()
+  for _, f in ipairs(overlays) do
+    if f:IsVisible() and f:IsMouseOver() then return true end
+  end
+end
+
+local function border(parent, color, size)
+  local sides = { { "TOPLEFT", "TOPRIGHT" }, { "BOTTOMLEFT", "BOTTOMRIGHT" },
+    { "TOPLEFT", "BOTTOMLEFT" }, { "TOPRIGHT", "BOTTOMRIGHT" } }
+  for k, side in ipairs(sides) do
+    local t = parent:CreateTexture(nil, "BORDER")
+    t:SetColorTexture(unpack(color))
+    t:SetPoint(side[1])
+    t:SetPoint(side[2])
+    if k < 3 then t:SetHeight(size or 1) else t:SetWidth(size or 1) end
+  end
+end
+
+local function label(parent, font, text, color)
+  local fs = parent:CreateFontString(nil, "OVERLAY", font)
+  fs:SetText(T(text))
+  if color then fs:SetTextColor(unpack(color)) end
+  return fs
+end
+
+local function button(parent, text, w, x, y, onClick, color, hover)
+  local b = CreateFrame("Button", nil, parent)
+  b:SetSize(w, 20)
+  b:SetPoint("TOPLEFT", x, y - 1)
+  local bg = fill(b, color or RENK.buton)
+  -- baslik cubugundaki X ve disli cercevesiz
+  if RENK.cerceve and color ~= RENK.baslik then border(b, RENK.cerceve) end
+  local fs = label(b, RENK.butonYazi, "")
+  fs:SetPoint("CENTER")
+  b:SetFontString(fs)
+  b:SetText(T(text))
+  b:SetScript("OnEnter", function() paint(bg, hover or RENK.uzeri) end)
+  b:SetScript("OnLeave", function() paint(bg, color or RENK.buton) end)
+  b:SetScript("OnClick", onClick)
+  return b
+end
+
+-- cizilmis carpi: kapatma ve listeden cikarma butonlari
+local function cross(b, size)
+  local t = b:CreateTexture(nil, "ARTWORK")
+  t:SetTexture("Interface\\AddOns\\Defterdar\\close")
+  t:SetSize(size, size)
+  t:SetPoint("CENTER")
+  t:SetVertexColor(unpack(RENK.carpi))
+end
+
+local function input(parent, text, w, x, y)
+  label(parent, "GameFontNormalSmall", text, RENK.soluk):SetPoint("TOPLEFT", x, y)
+  local box = CreateFrame("EditBox", nil, parent)
+  box:SetSize(w, 24)
+  box:SetPoint("TOPLEFT", x, y - 15)
+  box:SetFontObject("GameFontHighlight")
+  box:SetTextInsets(8, 8, 0, 0)
+  box:SetAutoFocus(false)
+  fill(box, RENK.kutu)
+  border(box, RENK.cizgi)
+  box:SetScript("OnEscapePressed", box.ClearFocus)
+  return box
+end
+
+-- duz pencere: zemin, kenarlik, baslik cubugu, kapatma tusu
+local function panel(frame, text)
+  if frame ~= win then overlays[#overlays + 1] = frame end
+  fill(frame, RENK.zemin)
+  border(frame, RENK.kenar, RENK.kalin)
+  local edge = RENK.kalin
+  local bar = frame:CreateTexture(nil, "BORDER")
+  paint(bar, RENK.baslik)
+  bar:SetPoint("TOPLEFT", edge, -edge)
+  bar:SetPoint("TOPRIGHT", -edge, -edge)
+  bar:SetHeight(30 - edge)
+  local line = frame:CreateTexture(nil, "ARTWORK")
+  line:SetColorTexture(unpack(RENK.serit))
+  line:SetPoint("TOPLEFT", edge, -30)
+  line:SetPoint("TOPRIGHT", -edge, -30)
+  line:SetHeight(2)
+  frame.title = label(frame, RENK.baslikYazi, text)
+  frame.title:SetPoint("TOPLEFT", 14, -9)
+  local close = button(frame, "", 24, 0, 0, function() frame:Hide() end, RENK.baslik, RENK.sil)
+  close:SetHeight(22)
+  cross(close, 13)
+  close:ClearAllPoints()
+  close:SetPoint("TOPRIGHT", -5, -4)
+end
+
+local function showItem(owner, e)
+  if not e then return end
+  -- ID'si olmayan kayit: oyun item'i taniyorsa isimden bul
+  local link = e.i > 0 and ("item:" .. e.i) or select(2, C_Item.GetItemInfo(e.n))
+  if not link then return end
+  GameTooltip:SetOwner(owner, "ANCHOR_CURSOR")
+  GameTooltip:SetHyperlink(link)
+  GameTooltip:Show()
+end
+
+-- "gg.aa.yyyy" -> yyyyaagg sayisi; bos = nil, hatali = false
+local function day8(box)
+  local text = strtrim(box:GetText())
+  if text == "" then return nil end
+  local d, m, y = text:match("^(%d%d?)%.(%d%d?)%.(%d%d%d%d)$")
+  if not d then return false end
+  return tonumber(y) * 10000 + tonumber(m) * 100 + tonumber(d)
+end
+
+-- ---------- Acilir takvim ----------
+local AYLAR = { "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran",
+  "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık" }
+
+local function makeCalendar(parent)
+  local cal = CreateFrame("Frame", nil, parent)
+  cal:SetSize(206, 198)
+  cal:SetFrameStrata("TOOLTIP")
+  cal:EnableMouse(true)
+  fill(cal, RENK.zemin)
+  border(cal, RENK.serit)
+  overlays[#overlays + 1] = cal
+  cal:Hide()
+  local year, month, days = 2026, 1, {}
+  local title = label(cal, "GameFontNormal", "")
+  title:SetPoint("TOP", 0, -10)
+
+  local function draw()
+    title:SetText(T(AYLAR[month]) .. " " .. year)
+    local first = (tonumber(date("%w", time({ year = year, month = month, day = 1, hour = 12 }))) + 6) % 7
+    local count = tonumber(date("%d", time({ year = year, month = month + 1, day = 0, hour = 12 })))
+    for k, b in ipairs(days) do
+      local d = k - first
+      b.day = (d >= 1 and d <= count) and d or nil
+      b:SetShown(b.day ~= nil)
+      b:SetText(b.day and tostring(b.day) or "")
+    end
+  end
+
+  local function move(step)
+    month = month + step
+    if month < 1 then month, year = 12, year - 1 elseif month > 12 then month, year = 1, year + 1 end
+    draw()
+  end
+  button(cal, "<", 26, 6, -5, function() move(-1) end)
+  button(cal, ">", 26, 174, -5, function() move(1) end)
+
+  for c, name in ipairs({ "Pt", "Sa", "Ça", "Pe", "Cu", "Ct", "Pz" }) do
+    label(cal, "GameFontNormalSmall", name, RENK.soluk):SetPoint("TOP", cal, "TOPLEFT", 19 + (c - 1) * 28, -32)
+  end
+  for k = 1, 42 do
+    local x, y = 6 + ((k - 1) % 7) * 28, -46 - math.floor((k - 1) / 7) * 25
+    days[k] = button(cal, "", 26, x, y, function(self)
+      cal.box:SetText(string.format("%02d.%02d.%04d", self.day, month, year))
+      cal:Hide()
+      if cal.pick then cal.pick() end
+    end)
+  end
+
+  -- kutunun bulundugu pencere kapaninca takvim de kapansin
+  cal:SetScript("OnUpdate", function(self)
+    if self.box and not self.box:IsVisible() then self:Hide() end
+  end)
+
+  -- tarih kutusuna tiklayinca takvim acilir, elle yazmak da mumkun
+  return function(box, pick)
+    box:SetScript("OnMouseDown", function(self)
+      if not self:IsEnabled() then return end
+      if cal:IsShown() and cal.box == self then cal:Hide() return end
+      local d, m, y = self:GetText():match("^(%d+)%.(%d+)%.(%d%d%d%d)$")
+      month = tonumber(m) or tonumber(date("%m"))
+      year = tonumber(y) or tonumber(date("%Y"))
+      if month < 1 or month > 12 then month = tonumber(date("%m")) end
+      cal.box, cal.pick = self, pick
+      cal:ClearAllPoints()
+      cal:SetPoint("TOPLEFT", self, "BOTTOMLEFT", 0, -2)
+      draw()
+      cal:Show()
+    end)
+  end
+end
+
+local linkBoxes = {}   -- shift+tik ile item linki alabilen kutular
+
+local function popup(parent, name, w, h, title)
+  local f = CreateFrame("Frame", name, parent)
+  f:SetSize(w, h)
+  f:SetPoint("CENTER")
+  f:SetFrameStrata("FULLSCREEN_DIALOG")
+  f:EnableMouse(true)
+  panel(f, title)
+  f:Hide()
+  return f
+end
+
+local function colored(e)
+  local quality = e.i > 0 and C_Item.GetItemQualityByID(e.i)
+  local color = quality and ITEM_QUALITY_COLORS[quality]
+  local name = "[" .. e.n .. "]"
+  if color then name = color.hex .. name .. "|r" end
+  return name
+end
+
+-- ---------- Hizli tur secimi (loot dusunce) ----------
+local askFrame
+local askList = {}
+
+local function buildAsk()
+  local f = CreateFrame("Frame", "DefterdarAsk", UIParent)
+  f:SetSize(14 + (#TURLER + 1) * 77 + 7, 118)
+  f:SetFrameStrata("HIGH")
+  f:SetClampedToScreen(true)
+  local at = DefterdarAyar.sorYer
+  if at then f:SetPoint(at[1], UIParent, at[2], at[3], at[4]) else f:SetPoint("TOP", 0, -170) end
+  f:SetMovable(true)
+  f:EnableMouse(true)
+  f:RegisterForDrag("LeftButton")
+  f:SetScript("OnDragStart", f.StartMoving)
+  f:SetScript("OnDragStop", function(self)
+    self:StopMovingOrSizing()
+    local point, _, relative, x, y = self:GetPoint()
+    DefterdarAyar.sorYer = { point, relative, x, y }
+  end)
+  panel(f, "Tür seç")
+  -- X ile kapatinca bekleyenler atlanir; kayitlar listede "-" olarak kalir
+  f:SetScript("OnHide", function(self) if not self:IsShown() then wipe(askList) end end)
+  f.who = label(f, "GameFontHighlight", "")
+  f.who:SetPoint("TOPLEFT", 14, -42)
+  f.what = label(f, "GameFontHighlight", "")
+  f.what:SetPoint("TOPLEFT", 14, -60)
+  f.what:SetWidth(#TURLER * 77 + 70)
+  f.what:SetJustifyH("LEFT")
+  f.what:SetWordWrap(false)
+  local hover = CreateFrame("Frame", nil, f)
+  hover:SetAllPoints(f.what)
+  hover:EnableMouse(true)
+  hover:SetScript("OnEnter", function(self) showItem(self, f.e) end)
+  hover:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  for k, tag in ipairs(TURLER) do
+    button(f, tag, 70, 14 + (k - 1) * 77, -86, function()
+      f.e.k = tag
+      change(f.e)
+    end)
+  end
+  button(f, "Sonra", 70, 14 + #TURLER * 77, -86, function()
+    table.remove(askList, 1)
+    drawAsk()
+  end, RENK.kutu)
+  return f
+end
+
+-- turu secilen ya da silinen kayitlar siradan duser
+drawAsk = function()
+  for k = #askList, 1, -1 do
+    if (askList[k].k or "-") ~= "-" or askList[k].d == 1 then table.remove(askList, k) end
+  end
+  local e = askList[1]
+  if not e then
+    if askFrame then askFrame:Hide() end
+    return
+  end
+  askFrame = askFrame or buildAsk()
+  askFrame.e = e
+  askFrame.title:SetText(T("Tür seç") .. (#askList > 1 and " (" .. #askList .. ")" or ""))
+  askFrame.who:SetText(painted(e.p))
+  askFrame.what:SetText(colored(e))
+  askFrame:Show()
+end
+
+ask = function(e)
+  if not tContains(askList, e) then askList[#askList + 1] = e end
+  drawAsk()
+end
+
+-- ---------- Senkron durumu ----------
+local function ago(t)
+  local m = math.floor((GetServerTime() - t) / 60)
+  if m < 1 then return T("az önce") end
+  if m < 60 then return string.format(T("%d dk önce"), m) end
+  if m < 1440 then return string.format(T("%d saat önce"), math.floor(m / 60)) end
+  return string.format(T("%d gün önce"), math.floor(m / 1440))
+end
+
+-- her officer icin: ad, durum yazisi, cevrimici, guild'de var
+local function syncState()
+  local out = {}
+  local ready = GetNumGuildMembers() > 0
+  for name in pairs(LIDERLER) do
+    if name ~= me() then
+      local full, online = member(name)
+      local last = DefterdarAyar.son[name]
+      local text
+      if not full then
+        text = ready and "|cffff5555" .. T("guild'de bulunamadı") .. "|r" or "..."
+      elseif blocked(name) then
+        online = false
+        text = "|cffff5555" .. T("rütbesi yetersiz") .. "|r"
+      else
+        text = (online and "|cff55dd55" .. T("çevrimiçi") or RENK.hexSoluk .. T("çevrimdışı")) .. "|r, " ..
+          (last and T("son yanıt: ") .. ago(last) or T("henüz yanıt yok"))
+      end
+      out[#out + 1] = { name = name, text = text, online = online, missing = ready and not full }
+    end
+  end
+  table.sort(out, function(a, b) return a.name < b.name end)
+  return out
+end
+
+local function syncTooltip(self)
+  GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+  GameTooltip:AddLine(T("Senkron"))
+  local all = syncState()
+  for _, one in ipairs(all) do GameTooltip:AddDoubleLine(one.name, one.text, 1, 1, 1, 0.8, 0.8, 0.8) end
+  if #all == 0 then GameTooltip:AddLine(T("Ayarlar'dan officer ekle"), 1, 1, 1) end
+  GameTooltip:AddLine(string.format(T("Kuyrukta bekleyen: %d"), #queue), 0.6, 0.64, 0.72)
+  GameTooltip:Show()
+end
+
+-- ---------- Oyuncu ozeti ----------
+local function makeSummary(parent)
+  local f = popup(parent, "DefterdarSummary", 520, 372, "")
+  local total = label(f, "GameFontHighlight", "")
+  total:SetPoint("TOPLEFT", 16, -44)
+  local last = label(f, "GameFontNormalSmall", "", RENK.soluk)
+  last:SetPoint("TOPLEFT", 16, -66)
+  local lines, list, offset = {}, {}, 0
+
+  local function draw()
+    offset = math.max(0, math.min(offset, #list - #lines))
+    for k, line in ipairs(lines) do
+      local e = list[k + offset]
+      line.e = e
+      line:SetShown(e ~= nil)
+      if e then
+        line.date:SetText(date("%d.%m.%Y", e.t))
+        line.item:SetText(colored(e))
+        line.tag:SetText(e.k or "-")
+        line.raid:SetText(e.r or "-")
+      end
+    end
+  end
+
+  for k = 1, 12 do
+    local line = CreateFrame("Frame", nil, f)
+    line:SetSize(496, 22)
+    line:SetPoint("TOPLEFT", 12, -88 - (k - 1) * 22)
+    line:EnableMouse(true)
+    fill(line, { RENK.satir[1], RENK.satir[2], RENK.satir[3], k % 2 == 0 and 0.015 or 0.045 })
+    for _, c in ipairs({ { "date", 6, 76 }, { "item", 88, 220 }, { "tag", 314, 30 }, { "raid", 350, 142 } }) do
+      local fs = label(line, "GameFontHighlightSmall", "")
+      fs:SetPoint("LEFT", c[2], 0)
+      fs:SetWidth(c[3])
+      fs:SetJustifyH("LEFT")
+      fs:SetWordWrap(false)
+      line[c[1]] = fs
+    end
+    line:SetScript("OnEnter", function(self) showItem(self, self.e) end)
+    line:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    lines[k] = line
+  end
+  f:EnableMouseWheel(true)
+  f:SetScript("OnMouseWheel", function(_, delta) offset = offset - delta * 3 draw() end)
+
+  return function(name)
+    list, offset = {}, 0
+    local count = { SR = 0, MS = 0, OS = 0, DE = 0 }
+    for _, e in ipairs(DefterdarKayitlar) do
+      if e.d == 0 and e.k ~= "LP" and e.p == name then
+        list[#list + 1] = e
+        if count[e.k] then count[e.k] = count[e.k] + 1 end
+      end
+    end
+    table.sort(list, function(a, b) return a.t > b.t end)
+    f.title:SetText(painted(name))
+    total:SetText(T("Toplam") .. " " .. #list .. " item   |   SR " .. count.SR .. "   MS " .. count.MS .. "   OS " .. count.OS .. "   DE " .. count.DE ..
+      "   " .. T("Etiketsiz") .. " " .. (#list - count.SR - count.MS - count.OS - count.DE))
+    local points = lootPoints()[nameKey(name)]
+    last:SetText(string.format(T("Loot Puanı: %d"), points and points.points or 0) .. (list[1] and "   |   " or "") .. (list[1] and (T("Son loot: ") .. date("%d.%m.%Y %H:%M", list[1].t)) or ""))
+    draw()
+    f:Show()
+  end
+end
+
+local function pasteBox(f)
+  local scroll = CreateFrame("ScrollFrame", nil, f, "UIPanelScrollFrameTemplate")
+  scroll:SetPoint("TOPLEFT", 14, -74)
+  scroll:SetPoint("BOTTOMRIGHT", -34, 14)
+  fill(scroll, RENK.kutu)
+  local box = CreateFrame("EditBox", nil, scroll)
+  box:SetMultiLine(true)
+  box:SetMaxLetters(0)
+  box:SetSize(570, 310)
+  box:SetFontObject("GameFontHighlightSmall")
+  box:SetAutoFocus(false)
+  box:SetScript("OnEscapePressed", function() f:Hide() end)
+  scroll:SetScrollChild(box)
+  -- bos kutu tek satir yuksekliginde kalir: alanin her yerine tiklayinca imlec gelsin
+  scroll:EnableMouse(true)
+  scroll:SetScript("OnMouseDown", function() box:SetFocus() end)
+  return box
+end
+
+-- ---------- SR listesi penceresi ----------
+local srWindow
+
+local function openSR()
+  if srWindow then srWindow() return end
+  local f = popup(UIParent, "DefterdarSoftRes", 620, 400, "Soft Reserve Import")
+  local status = label(f, "GameFontNormalSmall", "", RENK.soluk)
+  status:SetPoint("TOPRIGHT", -14, -46)
+  local box = pasteBox(f)
+
+  local function describe()
+    if not DefterdarSR then return T("softres.it > Gargul Export metnini Ctrl+V ile yapıştır") end
+    if not srActive() then return "|cffffaa33" .. T("Liste 24 saati geçti, yenisini yapıştır") .. "|r" end
+    local text = string.format(T("%d oyuncu, %d reserve - %s"), DefterdarSR.players, DefterdarSR.count, date("%d.%m.%Y %H:%M", DefterdarSR.t))
+    -- isimler oyundakiyle tutuyor mu
+    if IsInRaid() then
+      local group, matched = groupNames(), 0
+      for _, name in ipairs(group) do
+        if srKey(name, group) then matched = matched + 1 end
+      end
+      text = text .. string.format(T("  |  gruptaki %d kişiden %d eşleşti"), #group, matched)
+    end
+    return text
+  end
+
+  button(f, "Listeyi aktar", 100, 14, -40, function()
+    if importSR(box:GetText()) then
+      box:SetText("")
+      status:SetText("|cff55dd55" .. describe() .. "|r")
+      if refresh then refresh() end
+    else
+      status:SetText("|cffff5555" .. T("Liste okunamadı: Gargul ya da CSV metnini aynen yapıştır") .. "|r")
+    end
+  end)
+  button(f, "Listeyi sil", 80, 120, -40, function()
+    DefterdarSR = nil
+    status:SetText(describe())
+    if refresh then refresh() end
+  end, RENK.buton, RENK.sil)
+
+  srWindow = function()
+    box:SetText("")
+    status:SetText(describe())
+    f:Show()
+    box:SetFocus()
+  end
+  srWindow()
+end
+
+-- ---------- Dusen itemler ve reserve edenler ----------
+local dropFrame
+local drops, takenAt = {}, {}   -- dusenler: { id, link, n } ; takenAt: son verilme zamani
+
+local announcedAt = {}   -- otomatik duyurulanlar: item -> zaman
+
+-- calm: raid warning yerine raid sohbeti (geri sayim)
+local function say(text, calm)
+  if C_ChatInfo.InChatMessagingLockdown and C_ChatInfo.InChatMessagingLockdown() then
+    if calm then return end
+    print(T("Defterdar: şu an sohbete yazılamıyor, savaş bitince tekrar dene"))
+    return
+  end
+  local channel = IsInRaid() and (calm and "RAID" or "RAID_WARNING")
+    or IsInGroup() and "PARTY"
+  if not channel then print(text) return end   -- tek basina: yalnizca kendine gosterir
+  local send = C_ChatInfo.SendChatMessage or SendChatMessage
+  send(text, channel)
+end
+
+-- liste yoksa pencere yalnizca loot'u yonetene acilir (MS / OS roll icin)
+local function tracking()
+  return srActive() or (inCharge() and (IsInRaid() or testMode))
+end
+
+-- grupta olup item'i reserve edenler, oyundaki adlariyla
+-- bu dususte ayni item'i zaten alan, kalan kopyalar icin sayilmaz
+local function presentReservers(d)
+  if not srActive() then return {} end
+  local out, group = {}, groupNames()
+  local who = DefterdarSR.items[d.id] or {}
+  for _, name in ipairs(group) do
+    local key = srKey(name, group)
+    if key and who[key] and not d.won[nameKey(name)] then out[#out + 1] = name end
+  end
+  table.sort(out)
+  return out
+end
+
+-- ---------- Roll takibi ----------
+-- ayni anda tek item'in roll'u izlenir: son duyurulan
+local roll, rollFrame, giveFrame, drawRolls
+
+local ROLL_PATTERN = "^" .. (RANDOM_ROLL_RESULT or "%s rolls %d (%d-%d)")
+  :gsub("%%%d%$", "%%"):gsub("[%^%$%(%)%.%[%]%*%+%-%?]", "%%%0"):gsub("%%s", "(.+)"):gsub("%%d", "(%%d+)")
+
+-- names: roll atabilecekler (SR ya da esitlik) ; nil: gruptaki herkes
+-- carried: esitlikten once roll atanlar, onlar da kaybeden sayilir
+local function beginRoll(d, stage, names, tie, carried)
+  local allowed
+  if names then
+    allowed = {}
+    for _, name in ipairs(names) do allowed[nameKey(name)] = name end
+  end
+  -- tek kisi reserve attiysa sure yok: item zaten onun
+  local timed = DefterdarAyar.sure > 0 and not (names and #names < 2)
+  roll = { carried = carried or {}, ends = timed and GetTime() + DefterdarAyar.sure or nil, counted = 6, drop = d, stage = stage, allowed = allowed, tie = tie, list = {}, seen = {}, bad = {}, offset = 0, t = GetTime() }
+  drawRolls()
+end
+
+-- ilk 3 kisi, puan eklenmis toplamla: "Sonuç: Ayse Demir 55 (45+10), Mert Kaya 50"
+local function sayResult()
+  if #roll.list == 0 or not inCharge() then return end
+  local out = {}
+  for k = 1, math.min(3, #roll.list) do
+    local one = roll.list[k]
+    out[k] = one.name .. " " .. one.value .. (one.bonus > 0 and " (" .. one.raw .. "+" .. one.bonus .. ")" or "")
+  end
+  local first, second = roll.list[1], roll.list[2]
+  local tie = second and first.value == second.value
+  roll.told = true
+  say(T(tie and "Sonuç (eşitlik): " or "Sonuç: ") .. table.concat(out, ", "), true)
+end
+
+local function closeRoll(text)
+  roll.closed = true
+  say(T(text), true)
+  sayResult()
+  drawRolls()
+end
+
+-- son 5 saniye sohbette sayilir, sure bitince gelenler gecersizdir
+local function tickRoll()
+  if not roll or not roll.ends or roll.closed then return end
+  local left = math.ceil(roll.ends - GetTime())
+  if left <= 0 then
+    closeRoll("Roll kapandı")
+  elseif left <= 5 and left < roll.counted then
+    roll.counted = left
+    say(tostring(left), true)
+  end
+  if rollFrame then rollFrame.showClock() end
+end
+
+local function rollSuffix()
+  return DefterdarAyar.sure > 0 and string.format(T(" (%d sn)"), DefterdarAyar.sure) or ""
+end
+
+local function onRoll(text)
+  if not roll or not inCharge() or not text or (issecretvalue and issecretvalue(text)) then return end
+  local who, value, low, high = text:match(ROLL_PATTERN)
+  if not who then return end
+  local name = identity(who)
+  local key = nameKey(name)
+  local member = false
+  for _, one in ipairs((groupNames())) do member = member or nameKey(one) == key end
+  local why
+  if not member then why = "grupta yok"
+  elseif roll.drop.won[key] then why = "bu itemi aldı"
+  elseif roll.allowed and not roll.allowed[key] then why = roll.tie and "eşitlikte değil" or "SR yok"
+  elseif low ~= "1" or high ~= "100" then why = "1-100 değil"
+  elseif roll.seen[key] then why = "ikinci roll"
+  elseif roll.closed then why = "geç kaldı" end
+  if why then
+    roll.bad[#roll.bad + 1] = { name = name, value = value .. " (" .. low .. "-" .. high .. ")", why = why }
+  else
+    roll.seen[key] = true
+    -- puan yalnizca SR roll'una eklenir ; esitlik roll'u puansiz atilir
+    local bonus = roll.stage == "SR" and not roll.tie and bonusOf(name) or 0
+    roll.list[#roll.list + 1] = { name = name, raw = tonumber(value), bonus = bonus, value = tonumber(value) + bonus }
+    table.sort(roll.list, function(a, b)
+      if a.value ~= b.value then return a.value > b.value end
+      return a.name < b.name
+    end)
+    -- SR ya da esitlikte beklenen kalmadiysa sure dolmadan kapanir
+    if roll.ends and roll.allowed then
+      local waiting = false
+      for one in pairs(roll.allowed) do waiting = waiting or not roll.seen[one] end
+      if not waiting then closeRoll("Herkes attı, roll kapandı") return end
+    end
+  end
+  drawRolls()
+end
+
+-- en yuksek roll'da esitlik varsa o puan
+local function tiedValue()
+  local first, second = roll.list[1], roll.list[2]
+  return first and second and first.value == second.value and first.value or nil
+end
+
+local function gotBefore(name, id)
+  for _, e in ipairs(DefterdarKayitlar) do
+    if e.i == id and e.d == 0 and e.k ~= "DE" and nameKey(e.p) == nameKey(name) then return true end
+  end
+end
+
+-- item'i oyunun Master Loot fonksiyonuyla verir; loot penceresi acik olmali
+local function handOut(d, name, stage)
+  if not (GiveMasterLoot and GetMasterLootCandidate) then
+    print(T("Defterdar: bu grupta Master Loot kullanılamıyor, itemi oyunun menüsünden ver"))
+    return
+  end
+  local slots, anyone = 0, false
+  for slot = 1, GetNumLootItems() do
+    local link = GetLootSlotLink(slot)
+    if link and tonumber(link:match("item:(%d+)")) == d.id then
+      slots = slots + 1
+      for k = 1, 40 do
+        local candidate = GetMasterLootCandidate(slot, k)
+        anyone = anyone or candidate ~= nil
+        if candidate and nameKey(identity(candidate)) == nameKey(name) then
+          given[d.id] = { nameKey(name), stage, GetTime() }
+          GiveMasterLoot(slot, k)
+          return
+        end
+      end
+    end
+  end
+  if slots == 0 then print(T("Defterdar: önce cesedi açıp loot penceresini aç"))
+  elseif not anyone then print(T("Defterdar: bu grupta Master Loot kullanılamıyor, itemi oyunun menüsünden ver"))
+  else print(string.format(T("Defterdar: %s aday listesinde yok, uzakta ya da çevrimdışı olabilir"), name)) end
+end
+
+local function confirmGive(d, name, stage)
+  if not giveFrame then
+    local f = popup(UIParent, "DefterdarGive", 360, 136, "Item ver")
+    f.what = label(f, "GameFontHighlight", "")
+    f.what:SetPoint("TOP", 0, -44)
+    f.who = label(f, "GameFontNormal", "")
+    f.who:SetPoint("TOP", 0, -66)
+    button(f, "Evet", 100, 70, -100, function()
+      f:Hide()
+      handOut(f.d, f.person, f.stage)
+    end)
+    button(f, "Hayır", 100, 190, -100, function() f:Hide() end)
+    giveFrame = f
+  end
+  local f = giveFrame
+  f.d, f.person, f.stage = d, name, stage
+  f.what:SetText(string.format(T("%s bu kişiye verilsin mi?"), d.link))
+  f.who:SetText(painted(name) .. "   " .. stage)
+  f:Show()
+end
+
+local function buildRolls()
+  local f = CreateFrame("Frame", "DefterdarRolls", dropFrame)
+  f:SetPoint("TOPLEFT", dropFrame, "BOTTOMLEFT", 0, -6)
+  f:EnableMouse(true)
+  panel(f, "")
+  f.rows = {}
+  for k = 1, 10 do
+    local row = CreateFrame("Frame", nil, f)
+    row:SetSize(336, 22)
+    row:SetPoint("TOPLEFT", 12, -38 - (k - 1) * 22)
+    fill(row, { RENK.satir[1], RENK.satir[2], RENK.satir[3], k % 2 == 0 and 0.015 or 0.045 })
+    row.who = label(row, "GameFontHighlightSmall", "")
+    row.who:SetPoint("LEFT", 6, 0)
+    row.who:SetWidth(210)
+    row.who:SetJustifyH("LEFT")
+    row.who:SetWordWrap(false)
+    row.value = label(row, "GameFontHighlight", "")
+    row.value:SetPoint("RIGHT", -56, 0)
+    button(row, "Ver", 44, 290, 0, function() confirmGive(roll.drop, row.name, roll.stage) end)
+    f.rows[k] = row
+  end
+  f.empty = label(f, "GameFontNormalSmall", "henüz roll yok", RENK.soluk)
+  f.empty:SetPoint("TOPLEFT", 18, -42)
+  f.bad = CreateFrame("Frame", nil, f)
+  f.bad:SetSize(150, 20)
+  f.bad:SetPoint("BOTTOMLEFT", 14, 8)
+  f.bad:EnableMouse(true)
+  f.bad.text = label(f.bad, "GameFontNormalSmall", "", RENK.soluk)
+  f.bad.text:SetPoint("LEFT")
+  f.bad:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    for _, one in ipairs(roll.bad) do
+      GameTooltip:AddDoubleLine(painted(one.name), one.value .. "  " .. T(one.why), 1, 1, 1, 0.8, 0.8, 0.8)
+    end
+    GameTooltip:Show()
+  end)
+  f.bad:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  f.tie = button(f, "Eşitlik rollu", 110, 0, 0, function()
+    local value, names = tiedValue(), {}
+    if not value then return end
+    for _, one in ipairs(roll.list) do
+      if one.value == value then names[#names + 1] = one.name end
+    end
+    say(string.format(T("%s - eşitlik: %s - tekrar roll atın"), roll.drop.link, table.concat(names, ", ")) .. rollSuffix())
+    local carried = roll.carried
+    for _, one in ipairs(roll.list) do carried[nameKey(one.name)] = carried[nameKey(one.name)] or one end
+    beginRoll(roll.drop, roll.stage, names, true, carried)
+  end)
+  f.tie:ClearAllPoints()
+  f.tie:SetPoint("BOTTOMRIGHT", -12, 8)
+  f.title:SetWidth(245)
+  f.title:SetJustifyH("LEFT")
+  f.title:SetWordWrap(false)
+  f.clock = label(f, "GameFontHighlight", "")
+  f.clock:SetPoint("TOPRIGHT", -38, -9)
+  f.showClock = function()
+    if not roll or not roll.ends then f.clock:SetText("") return end
+    local left = math.max(0, math.ceil(roll.ends - GetTime()))
+    f.clock:SetText(roll.closed and "|cffff5555" .. T("kapandı") .. "|r" or (left <= 5 and "|cffff5555" or "|cff55dd55") .. left .. "|r")
+  end
+  f.more = button(f, "+10 sn", 60, 0, 0, function()
+    roll.ends = math.max(GetTime(), roll.ends) + 10
+    roll.closed, roll.counted = nil, 6
+    say(string.format(T("Süre %d saniye uzadı"), 10), true)
+    drawRolls()
+  end)
+  f:EnableMouseWheel(true)
+  f:SetScript("OnMouseWheel", function(_, delta)
+    if roll then roll.offset = roll.offset - delta drawRolls() end
+  end)
+  -- X: izlemeyi birak
+  f:SetScript("OnHide", function(self) if not self:IsShown() then roll = nil end end)
+  return f
+end
+
+drawRolls = function()
+  if not roll or not dropFrame then
+    if rollFrame then rollFrame:Hide() end
+    return
+  end
+  rollFrame = rollFrame or buildRolls()
+  local f, tied = rollFrame, tiedValue()
+  -- once roll atanlar, sonra beklenenler
+  local all = {}
+  for k, one in ipairs(roll.list) do all[k] = one end
+  local waiting = {}
+  for key, name in pairs(roll.allowed or {}) do
+    if not roll.seen[key] then waiting[#waiting + 1] = { name = name } end
+  end
+  table.sort(waiting, function(a, b) return a.name < b.name end)
+  for _, one in ipairs(waiting) do all[#all + 1] = one end
+  roll.offset = math.max(0, math.min(roll.offset, #all - #f.rows))
+  local points = lootPoints((GetInstanceInfo()), nightOf(GetServerTime()))
+  for k, row in ipairs(f.rows) do
+    local place = k + roll.offset
+    local one = all[place]
+    row:SetShown(one ~= nil)
+    if one then
+      row.name = one.name
+      local bonus = one.bonus or (roll.stage == "SR" and not roll.tie and bonusOf(one.name, points)) or 0
+      row.who:SetText((one.value and place .. ". " or "    ") .. painted(one.name) ..
+        (bonus > 0 and " |cff55dd55+" .. bonus .. "|r" or "") ..
+        (gotBefore(one.name, roll.drop.id) and "|cffffaa33" .. T(" (daha önce aldı)") .. "|r" or "") ..
+        (one.value and one.value == tied and "|cffffaa33" .. T("  (eşit)") .. "|r" or ""))
+      local winner = place == 1 and one.value and not tied
+      local extra = one.value and bonus > 0 and "|cff7a8090" .. one.raw .. "+" .. bonus .. " = |r" or ""
+      row.value:SetText(extra .. (one.value and (winner and "|cff55dd55" .. one.value .. "|r" or tostring(one.value)) or "|cff7a8090" .. T("bekleniyor") .. "|r"))
+    end
+  end
+  f.title:SetText(string.format(T("Roll: %s"), roll.stage) .. "   " .. roll.drop.link)
+  f.empty:SetShown(#all == 0)
+  f.bad:SetShown(#roll.bad > 0)
+  f.bad.text:SetText(string.format(T("%d geçersiz roll"), #roll.bad))
+  f.tie:SetShown(tied ~= nil)
+  f.more:SetShown(roll.ends ~= nil)
+  f.more:ClearAllPoints()
+  f.more:SetPoint("BOTTOMRIGHT", tied and -128 or -12, 8)
+  f.showClock()
+  local foot = (#roll.bad > 0 or tied or roll.ends) and 32 or 8
+  f:SetSize(360, 40 + math.max(1, math.min(#all, #f.rows)) * 22 + foot)
+  f:Show()
+end
+
+-- sira: once SR, SR yoksa MS, MS de yoksa OS ; asama = "SR", "MS" ya da "OS"
+-- sohbet satiri en fazla 255 bayt: isimler sigmazsa birden cok mesaja bolunur
+local function announce(d, stage)
+  if not inCharge() then return end   -- pencere acikken liderlik devredildi
+  local names = presentReservers(d)
+  d.stage = stage
+  lastStage[d.id] = { stage, GetTime() }
+  -- birden fazla dustuyse her kopya ayri roll'lanir: "(1/2)"
+  local link = d.link .. (d.total > 1 and " (" .. (d.total - d.n + 1) .. "/" .. d.total .. ")" or "")
+  if stage == "MS" then
+    say(string.format(T(#names == 0 and "%s - SR yok, MS roll atın" or "%s - MS roll atın"), link) .. rollSuffix())
+  elseif stage == "OS" then
+    say(string.format(T("%s - MS yok, OS roll atın"), link) .. rollSuffix())
+  elseif #names == 1 then
+    say(string.format(T("%s - SR: %s"), link, names[1]))
+  else
+    local function line(list) return string.format(T("%s - SR (%d): %s - roll atın"), link, #names, list) .. rollSuffix() end
+    local list = ""
+    local points = lootPoints((GetInstanceInfo()), nightOf(GetServerTime()))
+    for _, name in ipairs(names) do
+      local bonus = bonusOf(name, points)
+      if bonus > 0 then name = name .. " (+" .. bonus .. ")" end
+      local longer = list == "" and name or list .. ", " .. name
+      if #line(longer) > 250 and list ~= "" then
+        say(line(list))
+        longer = name
+      end
+      list = longer
+    end
+    say(line(list))
+  end
+  if stage == "SR" then announcedAt[d.id] = GetTime() end
+  beginRoll(d, stage, stage == "SR" and names or nil)
+end
+
+local drawDrops
+drawDrops = function()
+  if #drops == 0 or not tracking() then
+    if dropFrame then dropFrame:Hide() end
+    return
+  end
+  if not dropFrame then
+    local f = CreateFrame("Frame", "DefterdarDrops", UIParent)
+    f:SetFrameStrata("HIGH")
+    f:SetClampedToScreen(true)
+    local at = DefterdarAyar.srYer
+    if at then f:SetPoint(at[1], UIParent, at[2], at[3], at[4]) else f:SetPoint("LEFT", 40, 80) end
+    f:SetMovable(true)
+    f:EnableMouse(true)
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", f.StartMoving)
+    f:SetScript("OnDragStop", function(self)
+      self:StopMovingOrSizing()
+      local point, _, relative, x, y = self:GetPoint()
+      DefterdarAyar.srYer = { point, relative, x, y }
+    end)
+    f:SetScript("OnHide", function(self)
+      if self:IsShown() then return end
+      wipe(drops)
+      roll = nil
+      if rollFrame then rollFrame:Hide() end
+    end)
+    panel(f, "Düşen itemler")
+    f.rows = {}
+    dropFrame = f
+  end
+  local y = -42
+  for k = 1, math.max(#drops, #dropFrame.rows) do
+    local row = dropFrame.rows[k]
+    if not row then
+      row = CreateFrame("Frame", nil, dropFrame)
+      row:SetSize(332, 16)
+      row:EnableMouse(true)
+      row.item = label(row, "GameFontHighlight", "")
+      row.item:SetPoint("LEFT", 0, 0)
+      row.item:SetWidth(216)
+      row.item:SetJustifyH("LEFT")
+      row.item:SetWordWrap(false)
+      row.stages = {}
+      for n, stage in ipairs({ "SR", "MS", "OS" }) do
+        row.stages[stage] = button(row, stage, 34, 222 + (n - 1) * 37, 3, function()
+          announce(row.drop, stage)
+          drawDrops()
+        end)
+      end
+      row.names = label(row, "GameFontHighlightSmall", "")
+      row.names:SetPoint("TOPLEFT", 8, -18)
+      row.names:SetWidth(320)
+      row.names:SetJustifyH("LEFT")
+      row:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetHyperlink("item:" .. self.id)
+        GameTooltip:Show()
+      end)
+      row:SetScript("OnLeave", function() GameTooltip:Hide() end)
+      dropFrame.rows[k] = row
+    end
+    local d = drops[k]
+    row:SetShown(d ~= nil)
+    if d then
+      local text, count = reservers(d.id)
+      row.id, row.drop = d.id, d
+      -- son duyurulan asama yesil ; SR butonu yalnizca grupta reserve eden varsa
+      for stage, b in pairs(row.stages) do
+        b:SetShown(inCharge())
+        b:SetText(d.stage == stage and "|cff55dd55" .. stage .. "|r" or stage)
+      end
+      row.stages.SR:SetShown(inCharge() and #presentReservers(d) > 0)
+      row:ClearAllPoints()
+      row:SetPoint("TOPLEFT", 14, y)
+      row.item:SetText(d.link .. (d.n > 1 and "  x" .. d.n or "") .. (count > 0 and "  " .. RENK.hexVurgu .. "SR " .. count .. "|r" or ""))
+      row.names:SetText(text ~= "" and text or "|cff7a8090" .. T("reserve yok") .. "|r")
+      y = y - 18 - (row.names:GetStringHeight() or 12) - 10
+    end
+  end
+  dropFrame:SetSize(360, 6 - y)
+  dropFrame:Show()
+end
+
+-- reserve edilmis ya da kaydedilecek kalitede olan item'ler gosterilir
+local function addDrop(link, n)
+  local id = tonumber(link:match("item:(%d+)"))
+  if not id then return end
+  local quality = C_Item.GetItemQualityByID(link)
+  if not (srActive() and (DefterdarSR.items[id] or DefterdarSR.hard[id])) and (quality or 0) < (testMode and 2 or MIN_KALITE) then return end
+  for _, d in ipairs(drops) do
+    if d.id == id then
+      d.n, d.total = math.max(d.n, n), math.max(d.total, n)
+      return
+    end
+  end
+  drops[#drops + 1] = { id = id, link = link, n = n, total = n, won = {} }
+end
+
+-- loot penceresi acildi: kimin acmasi gerektigi loot yontemine gore degisir
+-- otomatik duyuru sirayla gider: bir item verilmeden digeri duyurulmaz, yoksa roll'lar karisir
+-- cesedi tekrar acinca 5 dakika icinde tekrarlamaz
+local BEKLEME = 10      -- item verildikten sonra siradaki otomatik duyuruya kadar saniye
+local waitUntil = 0
+
+local function announceNext()
+  if GetTime() < waitUntil then return end
+  if roll or not DefterdarAyar.duyur or not IsInRaid() or not UnitIsGroupLeader("player") then return end
+  for _, d in ipairs(drops) do
+    if GetTime() - (announcedAt[d.id] or -999) > 300 and #presentReservers(d) > 0 then
+      announce(d, "SR")
+      drawDrops()
+      return
+    end
+  end
+end
+
+local function onLootWindow()
+  if not tracking() then return end
+  local seen = {}
+  for slot = 1, GetNumLootItems() do
+    local link = GetLootSlotLink(slot)
+    if link and not (issecretvalue and issecretvalue(link)) then
+      local id = link:match("item:(%d+)")
+      if id then
+        seen[id] = seen[id] or { link = link, n = 0 }
+        seen[id].n = seen[id].n + 1
+      end
+    end
+  end
+  for _, one in pairs(seen) do addDrop(one.link, one.n) end
+  table.sort(drops, function(a, b) return a.id < b.id end)
+  drawDrops()
+  -- onceki cesette sahipsiz kalan eski roll yeni duyuruyu engellemesin
+  if roll and not seen[tostring(roll.drop.id)] and GetTime() - roll.t > 180 then
+    roll = nil
+    drawRolls()
+  end
+  announceNext()
+end
+
+-- raid uyarisinda paylasilan ya da roll'a cikan item
+local function onAnnounce(text)
+  if not tracking() or not text or (issecretvalue and issecretvalue(text)) then return end
+  for link in text:gmatch("|c.-|Hitem:.-|h|r") do
+    local id = tonumber(link:match("item:(%d+)"))
+    -- "X kazandi: [item]" duyurusu verilen item'i geri getirmesin
+    if GetTime() - (takenAt[id] or -999) > 30 then addDrop(link, 1) end
+  end
+  drawDrops()
+end
+
+-- SR'da roll atip kazanamayanlar ; reserve edip roll atmayan yazilmaz
+local function losersOf(winner)
+  if roll.stage ~= "SR" then return end
+  local all, out = {}, {}
+  for key, one in pairs(roll.carried) do all[key] = one end
+  for _, one in ipairs(roll.list) do all[nameKey(one.name)] = all[nameKey(one.name)] or one end
+  all[nameKey(winner)] = nil
+  for _, one in pairs(all) do out[#out + 1] = one end
+  table.sort(out, function(a, b)
+    if a.value ~= b.value then return a.value > b.value end
+    return a.name < b.name
+  end)
+  for k, one in ipairs(out) do out[k] = one.name:gsub("[=;]", " ") .. "=" .. one.raw .. (one.bonus > 0 and "+" .. one.bonus or "") end
+  return #out > 0 and table.concat(out, ";") or nil
+end
+
+dropTaken = function(id, player)
+  takenAt[id] = GetTime()
+  for k, d in ipairs(drops) do
+    if d.id == id then
+      d.n = d.n - 1
+      local losers
+      if roll and roll.drop == d then
+        losers = losersOf(player)
+        if not roll.told and #roll.list > 1 then sayResult() end   -- suresiz roll ya da erken verilen item
+        roll = nil
+      end
+      if d.n < 1 then
+        table.remove(drops, k)
+      else
+        -- kalan kopya icin sifirdan duyuru ve roll ; alan kisi tekrar katilamaz
+        d.won[nameKey(player)] = true
+        d.stage, announcedAt[id] = nil, nil
+      end
+      drawDrops()
+      drawRolls()
+      -- bu arada gelen gec roll'lar hicbir item'e sayilmaz ; elle duyuru beklemez
+      waitUntil = GetTime() + BEKLEME
+      C_Timer.After(BEKLEME + 0.1, announceNext)
+      return losers
+    end
+  end
+end
+
+-- ---------- Yedek al / yukle ----------
+-- yedekten yukleme: silinmis kayit geri acilir ve diger liderlere de gider
+local function restore(r)
+  local e = find(r)
+  if not (e and e.d == 1 and r.d == 0) then
+    merge(r)
+    return false
+  end
+  local uid, u = e.uid, e.u
+  for k, v in pairs(r) do e[k] = v end
+  e.uid, e.u = uid, u
+  change(e)
+  return true
+end
+
+local function makeBackup(parent)
+  local f = popup(parent, "DefterdarBackup", 620, 400, "Yedek")
+  local status = label(f, "GameFontNormalSmall", "", RENK.soluk)
+  status:SetPoint("TOPRIGHT", -14, -46)
+  local box = pasteBox(f)
+
+  button(f, "Yedek Al", 100, 14, -40, function()
+    local out = {}
+    -- sadece listede duran kayitlar; silinenler yedege girmez
+    for _, e in ipairs(DefterdarKayitlar) do
+      if e.d == 0 then out[#out + 1] = encode(e, "^") end
+    end
+    box:SetText(table.concat(out, "\n"))
+    box:SetFocus()
+    box:HighlightText()
+    status:SetText(string.format(T("%d kayıt - Ctrl+C ile kopyalayıp bir dosyaya kaydet"), #out))
+  end)
+  button(f, "Yedekten Yükle", 100, 120, -40, function()
+    local before, read, bad, back = #DefterdarKayitlar, 0, 0, 0
+    local redraw = refresh
+    refresh = nil
+    for line in box:GetText():gmatch("[^\r\n]+") do
+      local r = decode(line, "^")
+      if r then
+        if restore(r) then back = back + 1 end
+        read = read + 1
+      else
+        bad = bad + 1
+      end
+    end
+    refresh = redraw
+    refresh()
+    status:SetText(string.format(T("%d satır okundu, %d yeni, %d geri geldi, %d hatalı"), read, #DefterdarKayitlar - before, back, bad))
+  end)
+
+  return function()
+    box:SetText("")
+    status:SetText(T("Yedeği Ctrl+V ile yapıştırıp Yedekten Yükle'ye bas"))
+    f:Show()
+    box:SetFocus()
+  end
+end
+
+-- ---------- SR kaybedenler ----------
+local function lossesOf(records)
+  local out, wins = {}, lastWins()
+  -- ayni gece ayni item'i SR ile alanlar: kisi + item + gece -> zaman
+  local same = {}
+  for _, e in ipairs(DefterdarKayitlar) do
+    if e.d == 0 and e.k == "SR" then
+      local key = nameKey(e.p) .. e.i .. nightOf(e.t)
+      same[key] = math.max(same[key] or 0, e.t)
+    end
+  end
+  for _, e in ipairs(records) do
+    eachLoss(e, function(name, value, bonus, given)
+      -- sonraki kopyayi kazandiysa kaybeden sayilmaz ; puani verilmeden SR item'i aldiysa da listeden duser
+      if e.t <= (same[nameKey(name) .. e.i .. nightOf(e.t)] or 0) then return end
+      if not given and e.t <= (wins[nameKey(name)] or 0) then return end
+      out[#out + 1] = { g = given, e = e, p = name, v = value, b = bonus, n = e.n, i = e.i, w = e.p, r = e.r, l = e.l, t = e.t }
+    end)
+  end
+  table.sort(out, function(a, b)
+    if a.t ~= b.t then return a.t > b.t end
+    if a.v ~= b.v then return a.v > b.v end
+    return a.p < b.p
+  end)
+  return out
+end
+
+local function dropLoss(one)
+  local keep = {}
+  for part in one.e.s:gmatch("[^;]+") do
+    if part:match("^[^=]+") ~= one.p then keep[#keep + 1] = part end
+  end
+  one.e.s = table.concat(keep, ";")
+  change(one.e)
+end
+
+-- kayba puan verir (t: zaman) ya da geri alir (nil)
+local function markLoss(one, t)
+  local parts = {}
+  for part in one.e.s:gmatch("[^;]+") do
+    if part:match("^[^=]+") == one.p then part = part:gsub("@%d*$", "") .. (t and "@" .. t or "") end
+    parts[#parts + 1] = part
+  end
+  one.e.s = table.concat(parts, ";")
+  change(one.e)
+end
+
+-- kayiplari siler ; bunlardan gelen puanlar once "LP" kaydina cevrilir ki kaybolmasin
+local function clearLosses(records)
+  local now = GetServerTime()
+  local night = nightOf(now)
+  local before, raidOf = lootPoints(), {}
+  for _, e in ipairs(records) do
+    if e.d == 0 and nightOf(e.t) == night then
+      eachLoss(e, function(name) raidOf[nameKey(name)] = e.r end)
+    end
+  end
+  local tonight = {}
+  for key, raid in pairs(raidOf) do
+    local one = lootPoints(raid, night)[key]
+    tonight[key] = one and one.points or 0
+  end
+  local changed = {}
+  for _, e in ipairs(records) do
+    if e.d == 0 and e.s and e.s ~= "" then
+      e.s = ""
+      changed[#changed + 1] = e
+    end
+  end
+  local after = lootPoints()
+  for key, one in pairs(before) do
+    if one.points ~= (after[key] and after[key].points or 0) then
+      local lp = create(now, 0, one.p, tostring(one.points), 1, raidOf[key] or "-", "-", "LP")
+      if tonight[key] then
+        lp.s = tostring(tonight[key])
+        change(lp)
+      end
+    end
+  end
+  for _, e in ipairs(changed) do change(e) end
+end
+
+local function makeLosses(parent, onExcel)
+  local f = popup(parent, "DefterdarLosses", 890, 420, "SR Kaybedenler")
+  local COLS = { { "Karakter", 8, 150 }, { "Item", 164, 200 }, { "Roll", 370, 48 }, { "Kazanan", 424, 134 }, { "Raid", 564, 108 }, { "Tarih", 678, 70 }, { "Puan", 760, 60 } }
+  local rows, list, records, offset = {}, {}, {}, 0
+  local count = label(f, "GameFontNormalSmall", "", RENK.soluk)
+  count:SetPoint("BOTTOMLEFT", 14, 14)
+  local allButton, clearButton
+  local function line(y, k)
+    local row = CreateFrame("Frame", nil, f)
+    row:SetSize(866, 22)
+    row:SetPoint("TOPLEFT", 12, y)
+    row.cells = {}
+    for c, col in ipairs(COLS) do
+      local fs = label(row, k and "GameFontHighlightSmall" or "GameFontNormalSmall", k and "" or col[1], not k and RENK.soluk or nil)
+      fs:SetPoint("LEFT", col[2], 0)
+      fs:SetWidth(col[3])
+      fs:SetJustifyH("LEFT")
+      fs:SetWordWrap(false)
+      row.cells[c] = fs
+    end
+    return row
+  end
+  fill(line(-40), RENK.baslik)
+
+  local function draw()
+    list = lossesOf(records)
+    local times, people, pending = {}, 0, 0
+    for _, one in ipairs(list) do
+      if not one.g then pending = pending + 1 end
+      if not times[one.p] then people = people + 1 end
+      times[one.p] = (times[one.p] or 0) + 1
+    end
+    offset = math.max(0, math.min(offset, #list - #rows))
+    for k, row in ipairs(rows) do
+      local one = list[k + offset]
+      row.one = one
+      row:SetShown(one ~= nil)
+      if one then
+        local values = { painted(one.p) .. (times[one.p] > 1 and "  |cffffaa33x" .. times[one.p] .. "|r" or ""), colored(one),
+          one.b > 0 and one.v .. "+" .. one.b or tostring(one.v), painted(one.w), one.r or "-", date("%d.%m.%Y", one.t), "" }
+        for c, value in ipairs(values) do row.cells[c]:SetText(value) end
+        row.give:SetText(one.g and "|cff55dd55" .. T("verildi") .. "|r" or string.format(T("+%d ver"), PUAN))
+      end
+    end
+    count:SetText(#list > 0 and string.format(T("%d kayıp, %d kişi, %d puan bekliyor"), #list, people, pending) or T("Kayıp yok"))
+    f.pending = pending
+    clearButton:SetShown(#list > 0)
+    allButton:SetShown(pending > 0)
+    allButton:SetText(string.format(T("Hepsine ver (%d)"), pending))
+  end
+
+  for k = 1, 14 do
+    local row = line(-64 - (k - 1) * 22, k)
+    fill(row, { RENK.satir[1], RENK.satir[2], RENK.satir[3], k % 2 == 0 and 0.015 or 0.045 })
+    local hover = CreateFrame("Frame", nil, row)
+    hover:SetPoint("LEFT", COLS[2][2], 0)
+    hover:SetSize(COLS[2][3], 22)
+    hover:EnableMouse(true)
+    hover:SetScript("OnEnter", function(self) showItem(self, row.one) end)
+    hover:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    -- "verildi" tekrar tiklanirsa geri alinir
+    row.give = button(row, "", 68, 756, 0, function()
+      markLoss(row.one, not row.one.g and GetServerTime() or nil)
+      draw()
+    end)
+    cross(button(row, "", 22, 838, 0, function()
+      dropLoss(row.one)
+      draw()
+    end, RENK.buton, RENK.sil), 9)
+    rows[k] = row
+  end
+  local excel = button(f, "Excel", 90, 0, 0, function()
+    f:Hide()
+    onExcel(list)
+  end)
+  excel:ClearAllPoints()
+  excel:SetPoint("BOTTOMRIGHT", -12, 10)
+  allButton = button(f, "", 120, 0, 0, function()
+    local now = GetServerTime()
+    for _, one in ipairs(list) do
+      if not one.g then markLoss(one, now) end
+    end
+    draw()
+  end)
+  allButton:ClearAllPoints()
+  allButton:SetPoint("BOTTOMRIGHT", -110, 10)
+
+  local sure = popup(f, "DefterdarClear", 420, 150, "Kaybedenleri temizle")
+  sure:SetFrameStrata("TOOLTIP")
+  sure.what = label(sure, "GameFontHighlight", "")
+  sure.what:SetPoint("TOP", 0, -46)
+  sure.note = label(sure, "GameFontNormalSmall", "")
+  sure.note:SetPoint("TOP", 0, -74)
+  button(sure, "Evet", 110, 90, -112, function()
+    sure:Hide()
+    clearLosses(records)
+    draw()
+  end, RENK.sil, RENK.silUzeri)
+  button(sure, "Hayır", 110, 220, -112, function() sure:Hide() end)
+  clearButton = button(f, "Temizle", 80, 0, 0, function()
+    sure.what:SetText(string.format(T("%d kayıp listeden silinecek, emin misin?"), #list))
+    sure.note:SetText(f.pending > 0 and "|cffff5555" .. string.format(T("Dikkat: %d kaybın puanı verilmedi, puansız silinecek!"), f.pending) .. "|r"
+      or "|cff55dd55" .. T("Verilen puanlar korunur.") .. "|r")
+    sure:Show()
+  end, RENK.buton, RENK.sil)
+  clearButton:ClearAllPoints()
+  clearButton:SetPoint("BOTTOMRIGHT", -238, 10)
+  f:EnableMouseWheel(true)
+  f:SetScript("OnMouseWheel", function(_, delta) offset = offset - delta * 3 draw() end)
+  return function(current)
+    records, offset = current, 0
+    sure:Hide()
+    draw()
+    f:Show()
+  end
+end
+
+-- ---------- Loot puani penceresi ----------
+local function makePoints(parent)
+  local f = popup(parent, "DefterdarPoints", 420, 420, "Loot Puanı")
+  local who = input(f, "Karakter Adı-Soyadı", 200, 14, -40)
+  local value = input(f, "Puan", 70, 224, -40)
+  local rows, list, offset = {}, {}, 0
+  local count = label(f, "GameFontNormalSmall", "", RENK.soluk)
+  count:SetPoint("BOTTOMLEFT", 14, 14)
+
+  local function draw()
+    list = {}
+    for _, one in pairs(lootPoints()) do
+      if one.points > 0 then list[#list + 1] = one end
+    end
+    table.sort(list, function(a, b)
+      if a.points ~= b.points then return a.points > b.points end
+      return a.p < b.p
+    end)
+    offset = math.max(0, math.min(offset, #list - #rows))
+    for k, row in ipairs(rows) do
+      local one = list[k + offset]
+      row.one = one
+      row:SetShown(one ~= nil)
+      if one then
+        row.who:SetText(painted(one.p))
+        row.points:SetText("+" .. one.points)
+        row.last:SetText(date("%d.%m.%Y", one.t))
+      end
+    end
+    count:SetText(#list > 0 and string.format(T("%d kişi"), #list) or T("Puanı olan kimse yok"))
+  end
+
+  -- elle ayar: o andan itibaren gecerli deger
+  local function set(name, points)
+    create(GetServerTime(), 0, name, tostring(points), 1, "-", "-", "LP")
+    draw()
+  end
+  local function submit()
+    local name, points = shortName(who:GetText()), tonumber(strtrim(value:GetText()))
+    if name == "" or not points or points < 0 or points > 1000 then return end
+    set(name, math.floor(points))
+    who:SetText("")
+    value:SetText("")
+    who:SetFocus()
+  end
+  local apply = button(f, "Ekle", 90, 306, -54, submit)
+  apply:SetHeight(24)
+  value:SetScript("OnEnterPressed", submit)
+  who:SetScript("OnTabPressed", function() value:SetFocus() end)
+  value:SetScript("OnTabPressed", function() who:SetFocus() end)
+
+  for k = 1, 12 do
+    local row = CreateFrame("Frame", nil, f)
+    row:SetSize(396, 22)
+    row:SetPoint("TOPLEFT", 12, -92 - (k - 1) * 22)
+    row:EnableMouse(true)
+    fill(row, { RENK.satir[1], RENK.satir[2], RENK.satir[3], k % 2 == 0 and 0.015 or 0.045 })
+    row.who = label(row, "GameFontHighlightSmall", "")
+    row.who:SetPoint("LEFT", 8, 0)
+    row.points = label(row, "GameFontNormal", "")
+    row.points:SetPoint("LEFT", 218, 0)
+    row.last = label(row, "GameFontNormalSmall", "", RENK.soluk)
+    row.last:SetPoint("LEFT", 290, 0)
+    -- satira tiklayinca duzeltmek icin kutulara gelir
+    row:SetScript("OnMouseUp", function()
+      who:SetText(row.one.p)
+      value:SetText(tostring(row.one.points))
+      value:SetFocus()
+    end)
+    cross(button(row, "", 22, 370, 0, function() set(row.one.p, 0) end, RENK.buton, RENK.sil), 9)
+    rows[k] = row
+  end
+  f:EnableMouseWheel(true)
+  f:SetScript("OnMouseWheel", function(_, delta) offset = offset - delta * 3 draw() end)
+  return function()
+    offset = 0
+    who:SetText("")
+    value:SetText("")
+    draw()
+    f:Show()
+  end
+end
+
+-- ---------- Raid ozeti ----------
+-- ayni gece, ayni raid, ayni lider bir raid sayilir ; gece 06:00'ya kadar onceki gune yazilir
+local function makeRaids(parent, onPick)
+  local f = popup(parent, "DefterdarRaids", 520, 372, "Raid Özeti")
+  label(f, "GameFontNormalSmall", "Bir raid seç, listesi Excel biçiminde açılır", RENK.soluk):SetPoint("TOPLEFT", 14, -42)
+  local empty = label(f, "GameFontNormal", "Veri yok", RENK.soluk)
+  empty:SetPoint("CENTER")
+  local rows, raids, offset = {}, {}, 0
+  local function draw()
+    offset = math.max(0, math.min(offset, #raids - #rows))
+    for k, row in ipairs(rows) do
+      local one = raids[k + offset]
+      row.one = one
+      row:SetShown(one ~= nil)
+      if one then
+        row:SetText(date("%d.%m.%Y", one.night) .. "   " .. one.r .. "   " .. one.l .. "   (" .. string.format(T("%d item"), #one.records) .. ")")
+      end
+    end
+    empty:SetShown(#raids == 0)
+  end
+  for k = 1, 12 do
+    rows[k] = button(f, "", 492, 14, -62 - (k - 1) * 25, function(self)
+      f:Hide()
+      onPick(self.one)
+    end)
+  end
+  f:EnableMouseWheel(true)
+  f:SetScript("OnMouseWheel", function(_, delta) offset = offset - delta * 3 draw() end)
+  return function()
+    raids, offset = {}, 0
+    local seen = {}
+    for _, e in ipairs(DefterdarKayitlar) do
+      if e.d == 0 and e.k ~= "LP" then
+        local night = e.t - 6 * 3600
+        local key = date("%Y%m%d", night) .. "|" .. (e.r or "-") .. "|" .. (e.l or "-")
+        if not seen[key] then
+          seen[key] = { night = night, r = e.r or "-", l = e.l or "-", records = {} }
+          raids[#raids + 1] = seen[key]
+        end
+        table.insert(seen[key].records, e)
+      end
+    end
+    for _, one in ipairs(raids) do table.sort(one.records, function(a, b) return a.t < b.t end) end
+    table.sort(raids, function(a, b) return a.records[1].t > b.records[1].t end)
+    draw()
+    f:Show()
+  end
+end
+
+-- ---------- Ayarlardaki listeler (liderler, yoksayilanlar) ----------
+local function makeList(parent, title, x, entries, add, remove)
+  local box = input(parent, title, 196, x, -320)
+  local rows, offset, data = {}, 0, {}
+
+  local function draw()
+    data = entries()
+    offset = math.max(0, math.min(offset, #data - #rows))
+    for k, row in ipairs(rows) do
+      local d = data[k + offset]
+      row.key = d and d.key
+      row.text:SetText(d and d.text or "")
+      row:SetShown(d ~= nil)
+    end
+  end
+
+  local function submit()
+    local text = strtrim(box:GetText())
+    if text == "" then return end
+    local problem = add(text)
+    parent.hint:SetText(problem and "|cffff5555" .. problem .. "|r" or T(parent.hintText))
+    if problem then return end
+    box:SetText("")
+    draw()
+  end
+  button(parent, "Ekle", 60, x + 204, -336, submit)
+  box:SetScript("OnEnterPressed", submit)
+
+  for k = 1, 7 do
+    local row = CreateFrame("Frame", nil, parent)
+    row:SetSize(264, 22)
+    row:SetPoint("TOPLEFT", x, -366 - (k - 1) * 22)
+    fill(row, { RENK.satir[1], RENK.satir[2], RENK.satir[3], k % 2 == 0 and 0.015 or 0.045 })
+    row.text = label(row, "GameFontHighlightSmall", "")
+    row.text:SetPoint("LEFT", 8, 0)
+    row.text:SetWidth(220)
+    row.text:SetJustifyH("LEFT")
+    row.text:SetWordWrap(false)
+    cross(button(row, "", 24, 238, 0, function()
+      remove(row.key)
+      draw()
+    end, RENK.buton, RENK.sil), 9)
+    rows[k] = row
+  end
+  parent:EnableMouseWheel(true)
+  return draw, box, function(delta)
+    if rows[1]:IsMouseOver(0, -154, 0, 0) then offset = offset - delta draw() end
+  end
+end
+
+local function buildWindow()
+  win = CreateFrame("Frame", "DefterdarWindow", UIParent)
+  win:SetFrameStrata("DIALOG")
+  win:SetToplevel(true)
+  win:SetSize(930, 490)
+  panel(win, "Defterdar  " .. RENK.hexAlt .. T("Raid Item Geçmişi") .. "|r")
+  local calendar = makeCalendar(win)
+  local footer = label(win, "GameFontNormalSmall", "", RENK.soluk)
+  footer:SetPoint("BOTTOMLEFT", 14, 10)
+  win:SetPoint("CENTER")
+  win:SetMovable(true)
+  win:EnableMouse(true)
+  win:RegisterForDrag("LeftButton")
+  win:SetScript("OnDragStart", win.StartMoving)
+  win:SetScript("OnDragStop", win.StopMovingOrSizing)
+  if not tContains(UISpecialFrames, "DefterdarWindow") then tinsert(UISpecialFrames, "DefterdarWindow") end
+
+  local search = input(win, "Ara (Karakter Adı veya Item)", 250, 12, -40)
+  local syncButton = button(win, "Senkron et", 90, 730, -54, sync)
+  syncButton:SetHeight(24)
+  syncButton:HookScript("OnEnter", syncTooltip)
+  syncButton:HookScript("OnLeave", function() GameTooltip:Hide() end)
+  local form = CreateFrame("Frame", "DefterdarForm", win)
+  form:SetSize(470, 228)
+  panel(form, "")
+  form:SetPoint("CENTER")
+  form:SetFrameStrata("FULLSCREEN_DIALOG")
+  form:EnableMouse(true)
+  form:Hide()
+
+  local confirm = CreateFrame("Frame", "DefterdarConfirm", win)
+  confirm:SetSize(390, 236)
+  confirm:SetPoint("CENTER")
+  confirm:SetFrameStrata("FULLSCREEN_DIALOG")
+  confirm:EnableMouse(true)
+  panel(confirm, "Kaydı sil")
+  local info = {}
+  for k = 1, 6 do
+    info[k] = label(confirm, "GameFontHighlight", "")
+    info[k]:SetPoint("TOPLEFT", 20, -44 - (k - 1) * 18)
+  end
+  -- 2. satir item: uzerine gelince tooltip
+  local itemHover = CreateFrame("Frame", nil, confirm)
+  itemHover:SetPoint("LEFT", info[2], "LEFT")
+  itemHover:SetPoint("RIGHT", info[2], "RIGHT")
+  itemHover:SetHeight(18)
+  itemHover:EnableMouse(true)
+  itemHover:SetScript("OnEnter", function(self) showItem(self, confirm.e) end)
+  itemHover:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  local ask = label(confirm, "GameFontNormal", "Bu kayıt silinecek, emin misin?")
+  ask:SetPoint("BOTTOM", 0, 48)
+  button(confirm, "Evet", 110, 75, -202, function()
+    local e = confirm.e
+    confirm:Hide()
+    e.d = 1
+    deleted[#deleted + 1] = e
+    change(e)
+    print(string.format(T("Defterdar: defterden silindi: %s - [%s]"), e.p, e.n))
+  end, RENK.sil, RENK.silUzeri)
+  button(confirm, "Hayır", 110, 205, -202, function() confirm:Hide() end)
+  confirm:Hide()
+
+  local exp = CreateFrame("Frame", "DefterdarExport", win)
+  exp:SetSize(620, 410)
+  exp:SetPoint("CENTER")
+  exp:SetFrameStrata("FULLSCREEN_DIALOG")
+  exp:EnableMouse(true)
+  panel(exp, "Dışa aktar")
+  label(exp, "GameFontNormalSmall", "Ctrl+C ile kopyala (Ctrl+A hepsini seçer)", RENK.soluk):SetPoint("TOPLEFT", 14, -90)
+  local from = input(exp, "Başlangıç", 140, 14, -40)
+  local to = input(exp, "Bitiş", 140, 164, -40)
+  local found = label(exp, "GameFontNormalSmall", "", RENK.soluk)
+  found:SetPoint("TOPRIGHT", -14, -90)
+  local scroll = CreateFrame("ScrollFrame", nil, exp, "UIPanelScrollFrameTemplate")
+  scroll:SetPoint("TOPLEFT", 14, -110)
+  scroll:SetPoint("BOTTOMRIGHT", -34, 14)
+  local out = CreateFrame("EditBox", nil, scroll)
+  out:SetMultiLine(true)
+  out:SetWidth(2000)   -- satir alta kayarsa sutun ayraci kaybolabiliyor
+  out:SetFontObject("GameFontHighlightSmall")
+  out:SetAutoFocus(false)
+  out:SetScript("OnEscapePressed", function() exp:Hide() end)
+  scroll:SetScrollChild(out)
+  exp:Hide()
+  local rows, offset, selected, list = {}, 0, nil, {}
+  local player, item, day, raid, lead, raidMenu, setTag
+
+  -- sutunlar: baslik, x, genislik
+  local COLS = { { "Karakter", 8, 140 }, { "Item", 154, 200 }, { "Raid", 360, 128 },
+    { "Tarih", 494, 106 }, { "Tür", 606, 36 }, { "Raid Lideri", 648, 126 } }
+  local showPlayer = makeSummary(win)
+
+  local function cell(parent, col, y, font)
+    local fs = parent:CreateFontString(nil, "OVERLAY", font)
+    fs:SetPoint("LEFT", parent, "TOPLEFT", col[2], y)
+    fs:SetWidth(col[3])
+    fs:SetJustifyH("LEFT")
+    fs:SetWordWrap(false)
+    return fs
+  end
+
+  local header = CreateFrame("Frame", nil, win)
+  header:SetSize(906, 22)
+  header:SetPoint("TOPLEFT", 12, -132)
+  fill(header, RENK.baslik)
+  -- basliga tiklayinca siralar, tekrar tiklayinca ters cevirir
+  local KEYS = { "p", "n", "r", "t", "k", "l" }
+  local sortCol, sortDesc, heads = 4, true, {}
+  local arrow = header:CreateTexture(nil, "OVERLAY")
+  arrow:SetTexture("Interface\\AddOns\\Defterdar\\arrow")
+  arrow:SetSize(11, 11)
+  arrow:SetVertexColor(unpack(RENK.vurgu))
+  local function drawHeads()
+    for c, fs in ipairs(heads) do
+      local on = c == sortCol
+      fs:SetText(T(COLS[c][1]))
+      fs:SetTextColor(unpack(on and RENK.vurgu or RENK.soluk))
+      if on then
+        arrow:ClearAllPoints()
+        arrow:SetPoint("LEFT", fs, "LEFT", fs:GetStringWidth() + 4, 0)
+        -- ayni resim: artan siralamada dikey cevrilir
+        if sortDesc then arrow:SetTexCoord(0, 1, 0, 1) else arrow:SetTexCoord(0, 1, 1, 0) end
+      end
+    end
+  end
+  for c, col in ipairs(COLS) do
+    heads[c] = cell(header, col, -11, "GameFontNormalSmall")
+    local hit = CreateFrame("Button", nil, header)
+    hit:SetPoint("LEFT", col[2], 0)
+    hit:SetSize(col[3], 22)
+    hit.sort = c
+    hit:SetScript("OnClick", function()
+      if sortCol == c then sortDesc = not sortDesc else sortCol, sortDesc = c, KEYS[c] == "t" end
+      offset = 0
+      drawHeads()
+      refresh()
+    end)
+  end
+  drawHeads()
+  local function before(a, b)
+    local key = KEYS[sortCol]
+    local x, y = a[key] or "-", b[key] or "-"
+    if key ~= "t" then x, y = x:lower(), y:lower() end
+    if x ~= y then
+      if sortDesc then return x > y end
+      return x < y
+    end
+    if a.t ~= b.t then return a.t > b.t end
+    return a.uid < b.uid
+  end
+
+  for k = 1, SATIR do
+    local row = CreateFrame("Frame", nil, win)
+    row:SetSize(906, 22)
+    row:SetPoint("TOPLEFT", 12, -156 - (k - 1) * 22)
+    fill(row, { RENK.satir[1], RENK.satir[2], RENK.satir[3], k % 2 == 0 and 0.015 or 0.045 })
+    local glow = row:CreateTexture(nil, "BORDER")
+    glow:SetAllPoints()
+    glow:SetColorTexture(unpack(RENK.parla))
+    glow:Hide()
+    -- OnUpdate: fare satirdaki butonlarin ustundeyken de satir parlasin
+    row:SetScript("OnUpdate", function(self)
+      glow:SetShown(self:IsMouseOver() and not covered())
+    end)
+    row.cells = {}
+    for c, col in ipairs(COLS) do row.cells[c] = cell(row, col, -11, "GameFontHighlightSmall") end
+
+    -- karakter adina tiklayinca oyuncu ozeti
+    local who = CreateFrame("Button", nil, row)
+    who:SetPoint("LEFT", row, "LEFT", COLS[1][2], 0)
+    who:SetSize(COLS[1][3], 22)
+    who:SetScript("OnClick", function() showPlayer(row.e.p) end)
+    who:SetScript("OnEnter", function(self)
+      GameTooltip:SetOwner(self, "ANCHOR_CURSOR")
+      GameTooltip:AddLine(T("Tıkla: oyuncu özeti"))
+      GameTooltip:Show()
+    end)
+    who:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+    -- tur hucresi: tikladikca - > MS > OS > DE
+    row.tag = button(row, "-", 34, COLS[5][2] - 6, 0, function()
+      local e = row.e
+      local n = 0   -- etiketsiz kayit ilk tiklamada SR olur
+      for k, v in ipairs(TURLER) do if v == e.k then n = k end end
+      e.k = TURLER[n % #TURLER + 1]
+      change(e)
+    end)
+
+    row:EnableMouse(true)
+    -- tooltip alani sadece item adinin ustu
+    row.hover = CreateFrame("Frame", nil, row)
+    row.hover:SetPoint("LEFT", row, "LEFT", COLS[2][2], 0)
+    row.hover:SetSize(COLS[2][3], 22)
+    row.hover:EnableMouse(true)
+    row.hover:SetScript("OnEnter", function(self) showItem(self, row.e) end)
+    row.hover:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+    -- tarihin ustune gelince son degisiklik
+    row.when = CreateFrame("Frame", nil, row)
+    row.when:SetPoint("LEFT", row, "LEFT", COLS[4][2], 0)
+    row.when:SetSize(COLS[4][3], 22)
+    row.when:EnableMouse(true)
+    row.when:SetScript("OnEnter", function(self)
+      GameTooltip:SetOwner(self, "ANCHOR_CURSOR")
+      GameTooltip:AddLine(T("Son değiştiren: ") .. (row.e.b or "-"))
+      GameTooltip:AddLine(date("%d.%m.%Y %H:%M", row.e.u), 1, 1, 1)
+      GameTooltip:Show()
+    end)
+    row.when:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+    button(row, "Değiştir", 76, 780, 0, function()
+      confirm:Hide()
+      selected = row.e
+      player:SetText(selected.p)
+      item:SetText(selected.n)
+      day:SetText(date("%d.%m.%Y", selected.t))
+      day:SetEnabled(false)
+      raidMenu:Hide()
+      form.title:SetText(T("Kaydı düzenle") .. "   " .. RENK.hexSoluk .. T("son değiştiren: ") .. (selected.b or "-") .. "|r")
+      raid:SetText(selected.r or "-")
+      lead:SetText(selected.l or "-")
+      setTag(selected.k or "-")
+      form:Show()
+    end)
+    row.del = button(row, "Sil", 44, 860, 0, function()
+      local e = row.e
+      form:Hide()
+      confirm.e = e
+      local function line(name, value) return RENK.hexSoluk .. T(name) .. ":|r  " .. value end
+      local lines = { line("Karakter", painted(e.p)), line("Item", row.cells[2]:GetText() or e.n),
+        line("Raid", e.r or "-"), line("Tarih", date("%d.%m.%Y %H:%M", e.t)),
+        line("Raid Lideri", e.l or "-"), line("Tür", e.k or "-") }
+      for k, text in ipairs(lines) do info[k]:SetText(text) end
+      confirm:Show()
+    end, RENK.buton, RENK.sil)
+    rows[k] = row
+  end
+
+  player = input(form, "Karakter Adı-Soyadı", 120, 12, -40)
+  item = input(form, "Item Adı / ID", 180, 146, -40)
+  day = input(form, "Tarih (yeni kayıt)", 112, 346, -40)
+  calendar(day)
+  label(form, "GameFontNormalSmall", "Raid", RENK.soluk):SetPoint("TOPLEFT", 12, -90)
+  raidMenu = CreateFrame("Frame", nil, form)
+  raidMenu:SetSize(250, #RAIDLER * 21)
+  raidMenu:SetPoint("TOPLEFT", 12, -130)
+  raidMenu:SetFrameStrata("TOOLTIP")
+  raidMenu:EnableMouse(true)
+  fill(raidMenu, RENK.baslik)
+  overlays[#overlays + 1] = raidMenu
+  raidMenu:Hide()
+  raid = button(form, "", 250, 12, -104, function() raidMenu:SetShown(not raidMenu:IsShown()) end, RENK.kutu)
+  raid:SetHeight(24)
+  border(raid, RENK.cizgi)
+  label(raid, "GameFontNormalSmall", "v", RENK.soluk):SetPoint("RIGHT", -8, 0)
+  for k, name in ipairs(RAIDLER) do
+    button(raidMenu, name, 250, 0, -(k - 1) * 21, function()
+      raid:SetText(name)
+      raidMenu:Hide()
+    end)
+  end
+  form:SetScript("OnHide", function() raidMenu:Hide() end)
+  lead = input(form, "Raid Lideri", 182, 276, -90)
+
+  label(form, "GameFontNormalSmall", "Tür", RENK.soluk):SetPoint("TOPLEFT", 12, -138)
+  local formTag, tagButtons = "-", {}
+  local tagWarning = label(form, "GameFontNormalSmall", "Tür seçmelisin", { 1, 0.35, 0.35 })
+  tagWarning:SetPoint("TOPLEFT", 270, -158)
+  setTag = function(tag)
+    formTag = tag
+    tagWarning:Hide()
+    for k, b in ipairs(tagButtons) do
+      b:SetText(TURLER[k] == tag and (RENK.hexVurgu .. "[ " .. TURLER[k] .. " ]|r") or TURLER[k])
+    end
+  end
+  for k, tag in ipairs(TURLER) do
+    tagButtons[k] = button(form, tag, 56, 12 + (k - 1) * 62, -153, function() setTag(tag) end)
+  end
+
+  local addButton = button(win, "+ Kayıt Ekle", 90, 632, -54, function()
+    confirm:Hide()
+    selected = nil
+    for _, box in ipairs({ player, item, day, raid, lead }) do box:SetText("") end
+    day:SetText(date("%d.%m.%Y"))
+    day:SetEnabled(true)
+    raidMenu:Hide()
+    setTag("-")
+    form.title:SetText(T("Kayıt Ekle"))
+    form:Show()
+    player:SetFocus()
+  end)
+  addButton:SetHeight(24)
+
+  -- Item kutusu seciliyken shift+tik ile item linki kutuya gelir
+  linkBoxes[#linkBoxes + 1] = item
+  local function insert(link)
+    for _, box in ipairs(linkBoxes) do
+      if link and box:HasFocus() then box:SetText(link) end
+    end
+  end
+  if not linkHooked then
+    linkHooked = true
+    if ChatFrameUtil and ChatFrameUtil.InsertLink then
+      hooksecurefunc(ChatFrameUtil, "InsertLink", insert)
+    elseif ChatEdit_InsertLink then
+      hooksecurefunc("ChatEdit_InsertLink", insert)
+    end
+  end
+
+  -- Tab sonraki kutuya, Shift+Tab onceki kutuya gecer
+  local order = { player, item, day, lead }
+  for k, box in ipairs(order) do
+    box:SetScript("OnTabPressed", function()
+      local step = IsShiftKeyDown() and -1 or 1
+      local n = k
+      repeat n = (n - 1 + step) % #order + 1 until order[n]:IsEnabled()
+      order[n]:SetFocus()
+    end)
+  end
+
+  local function field(box)
+    local v = strtrim(box:GetText() or ""):gsub("\t", " ")
+    return v ~= "" and v or "-"
+  end
+
+  local function readForm()
+    local p, text = strtrim(player:GetText()), strtrim(item:GetText())
+    if p == "" or text == "" or (p .. text):find("\t") then
+      print(T("Defterdar: oyuncu ve item gerekli"))
+      return
+    end
+    local id = tonumber(text:match("item:(%d+)") or text:match("^%d+$"))
+    local name = text:match("%[(.-)%]") or (id and C_Item.GetItemNameByID(id)) or text
+    return p, id or 0, name
+  end
+
+  button(form, "Kaydet", 110, 120, -192, function()
+    local p, id, name = readForm()
+    if not p then return end
+    if formTag == "-" then tagWarning:Show() return end
+    if selected then
+      if selected.d == 1 then return end
+      if name ~= selected.n or id > 0 then selected.i, selected.n = id, name end
+      selected.p, selected.r, selected.l, selected.k = p, field(raid), field(lead), formTag
+      change(selected)
+    else
+      local d, m, y = day:GetText():match("^(%d+)%.(%d+)%.(%d+)$")
+      local t = GetServerTime()
+      -- bugun disindaki tarihlerde saat 21:00 yazilir
+      if d and day:GetText() ~= date("%d.%m.%Y") then
+        t = time({ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 21 })
+      end
+      create(t, id, p, name, 1, field(raid), field(lead), formTag)
+    end
+    form:Hide()
+  end)
+  button(form, "Vazgeç", 110, 240, -192, function() form:Hide() end)
+
+  -- ---------- filtreler: raid ve tarih ----------
+  local raidFilter
+  local missingOnly = false
+  local fFrom = input(win, "Başlangıç", 140, 276, -84)
+  local fTo = input(win, "Bitiş", 140, 428, -84)
+  label(win, "GameFontNormalSmall", "Raid", RENK.soluk):SetPoint("TOPLEFT", 12, -84)
+  local menu = CreateFrame("Frame", nil, win)
+  menu:SetFrameStrata("FULLSCREEN_DIALOG")
+  menu:SetPoint("TOPLEFT", 12, -124)
+  menu:EnableMouse(true)
+  fill(menu, RENK.baslik)
+  overlays[#overlays + 1] = menu
+  menu:Hide()
+  local raidButton
+  local options = {}
+
+  local function filtered()
+    offset = 0
+    refresh()
+  end
+
+  local function choose(name)
+    raidFilter = name
+    raidButton:SetText(T(name or "Tüm Raidler"))
+    menu:Hide()
+    filtered()
+  end
+
+  raidButton = button(win, "Tüm Raidler", 250, 12, -100, function()
+    if menu:IsShown() then menu:Hide() return end
+    local names = { "Tüm Raidler" }
+    for _, name in ipairs(RAIDLER) do names[#names + 1] = name end
+    for k = 1, math.max(#names, #options) do
+      local option = options[k]
+      if not option then
+        option = button(menu, "", 250, 0, -(k - 1) * 21, function(self) choose(self.raid) end)
+        options[k] = option
+      end
+      option:SetShown(names[k] ~= nil)
+      option.raid = k > 1 and names[k] or nil
+      option:SetText(T(names[k] or ""))
+    end
+    menu:SetSize(250, #names * 21)
+    menu:Show()
+  end)
+
+  for _, box in ipairs({ fFrom, fTo }) do
+    box:SetScript("OnTextChanged", filtered)
+    calendar(box, filtered)
+  end
+  fFrom:SetScript("OnTabPressed", function() fTo:SetFocus() end)
+  fTo:SetScript("OnTabPressed", function() fFrom:SetFocus() end)
+
+  button(win, "Temizle", 90, 580, -100, function()
+    search:SetText("")
+    fFrom:SetText("")
+    fTo:SetText("")
+    missingOnly = false
+    choose(nil)
+  end)
+
+  -- turu secilmemis kayitlar; isaretlenen satir filtre kapanana kadar listede kalir
+  local kept, missing = {}, 0
+  local missButton = button(win, "", 96, 676, -100, function()
+    missingOnly = not missingOnly
+    kept = {}
+    filtered()
+  end)
+  local srButton = button(win, "Soft Reserve Import", 140, 778, -100, function()
+    form:Hide()
+    confirm:Hide()
+    openSR()
+  end)
+
+  refresh = function()
+    local first, last = day8(fFrom), day8(fTo)
+    local function matches(e)
+      if missingOnly and not kept[e] then return false end
+      if raidFilter and e.r ~= raidFilter then return false end
+      local when = tonumber(nightOf(e.t))
+      -- yarim yazilmis tarih (false) filtre uygulamaz
+      return (not first or when >= first) and (not last or when <= last)
+    end
+    local q = strtrim(search:GetText()):lower()
+    list, missing = {}, 0
+    for _, e in ipairs(DefterdarKayitlar) do
+      if e.d == 0 and (e.k or "-") == "-" then
+        missing = missing + 1
+        if missingOnly then kept[e] = true end
+      end
+      if e.d == 0 and e.k ~= "LP" and matches(e) and (e.p:lower():find(q, 1, true) or e.n:lower():find(q, 1, true)) then list[#list + 1] = e end
+    end
+    table.sort(list, before)
+    offset = math.max(0, math.min(offset, #list - SATIR))
+    for k, row in ipairs(rows) do
+      local e = list[k + offset]
+      row.e = e
+      row:SetShown(e ~= nil)
+      if e then
+        local values = { painted(e.p), colored(e), e.r or "-", date("%d.%m.%Y %H:%M", e.t), "", e.l or "-" }
+        for c, value in ipairs(values) do row.cells[c]:SetText(value) end
+        row.tag:SetText(e.k or "-")
+        row.hover:SetWidth(math.min(row.cells[2]:GetStringWidth() or 200, 200))
+      end
+    end
+  end
+
+  -- source: nil ise ana liste ; yoksa raid ozeti ya da kaybedenler
+  local source
+  local function export()
+    local function clean(v) return (tostring(v or "-"):gsub("[\t\r\n]", " ")) end
+    local first, last = day8(from), day8(to)
+    local lines = {}
+    if first == false or last == false then
+      found:SetText(T("Tarih gg.aa.yyyy şeklinde olmalı"))
+    else
+      -- arama kutusuna ve tarih araligina uyan kayitlar (iki gun de dahil)
+      for _, e in ipairs(source or list) do
+        local when = tonumber(nightOf(e.t))
+        if (not first or when >= first) and (not last or when <= last) then
+          local cols = { clean(e.p), clean(e.n), clean(e.r), date("%d.%m.%Y %H:%M", e.t), clean(e.l), clean(e.k or e.w and "SR") }
+          -- kaybedenler: ayni sutunlar, sonuna roll ve kazanan
+          if e.w then
+            cols[7] = e.b > 0 and e.v .. "+" .. e.b or tostring(e.v)
+            cols[8] = clean(e.w)
+            cols[9] = e.g and "+" .. PUAN or "-"
+          end
+          lines[#lines + 1] = table.concat(cols, "\t")
+        end
+      end
+      found:SetText(string.format(T("%d Kayıt"), #lines))
+    end
+    out:SetText(table.concat(lines, "\n"))
+    out:SetFocus()
+    out:HighlightText()
+  end
+
+  -- tarih yazarken imlec kutuda kalsin
+  local function typed(box, user)
+    if not user then return end
+    export()
+    box:SetFocus()
+  end
+  from:SetScript("OnTextChanged", typed)
+  to:SetScript("OnTextChanged", typed)
+  from:SetScript("OnTabPressed", function() to:SetFocus() end)
+  to:SetScript("OnTabPressed", function() from:SetFocus() end)
+  calendar(from, export)
+  calendar(to, export)
+
+  local function range(days)
+    from:SetText(days and date("%d.%m.%Y", GetServerTime() - days * 86400) or "")
+    to:SetText(days and date("%d.%m.%Y") or "")
+    export()
+  end
+  button(exp, "Son 5 gün", 90, 416, -55, function() range(4) end)
+  button(exp, "Son 3 gün", 90, 320, -55, function() range(2) end)
+  button(exp, "Tümü", 90, 512, -55, function() range(nil) end)
+
+  local exportButton = button(win, "Excel", 90, 828, -54, function()
+    form:Hide()
+    confirm:Hide()
+    source = nil
+    exp:Show()
+    exp.title:SetText(T("Dışa aktar"))
+    export()
+  end)
+  exportButton:SetHeight(24)
+
+  local function exportFrom(rows, title)
+    source = rows
+    from:SetText("")
+    to:SetText("")
+    exp:Show()
+    exp.title:SetText(title)
+    export()
+  end
+  local showLosses = makeLosses(win, function(rows) exportFrom(rows, T("SR Kaybedenler")) end)
+  local lossButton = button(win, "Kaybedenler", 84, 390, -54, function()
+    form:Hide()
+    confirm:Hide()
+    exp:Hide()
+    showLosses(list)
+  end)
+  lossButton:SetHeight(24)
+  win.showPending = function()
+    local pending = false
+    for _, one in ipairs(lossesOf(DefterdarKayitlar)) do
+      if one.e.d == 0 and not one.g then pending = true end
+    end
+    lossButton:SetText(pending and "|cffffaa33" .. T("Kaybedenler") .. "|r" or T("Kaybedenler"))
+  end
+  local showRaids = makeRaids(win, function(one)
+    exportFrom(one.records, date("%d.%m.%Y", one.night) .. "  " .. one.r .. "  " .. one.l)
+  end)
+  local raidsButton = button(win, "Raid Özeti", 74, 478, -54, function()
+    form:Hide()
+    confirm:Hide()
+    exp:Hide()
+    showRaids()
+  end)
+  raidsButton:SetHeight(24)
+  local showPoints = makePoints(win)
+  local pointsButton = button(win, "Loot Puanı", 72, 556, -54, function()
+    form:Hide()
+    confirm:Hide()
+    exp:Hide()
+    showPoints()
+  end)
+  pointsButton:SetHeight(24)
+
+  -- loot kaydini ac / kapat
+  recordButton = button(win, recordState(), 110, 274, -54, toggleRecording)
+  recordButton:SetHeight(24)
+
+  -- ---------- Ayarlar ----------
+  local opts = CreateFrame("Frame", "DefterdarOptions", win)
+  opts:SetSize(590, 590)
+  opts:SetPoint("CENTER")
+  opts:SetFrameStrata("FULLSCREEN_DIALOG")
+  opts:EnableMouse(true)
+  panel(opts, "Ayarlar")
+  opts:Hide()
+  local function onOff(v) return v and ("|cff55dd55" .. T("Açık") .. "|r") or ("|cffff5555" .. T("Kapalı") .. "|r") end
+  local function row(text, y)
+    label(opts, "GameFontHighlight", text):SetPoint("TOPLEFT", 16, y - 5)
+  end
+  local mapButton, tipButton
+  row("Minimap Butonu", -48)
+  mapButton = button(opts, "", 90, 474, -48, function()
+    DefterdarAyar.minimap = not DefterdarAyar.minimap
+    mini:SetShown(DefterdarAyar.minimap)
+    mapButton:SetText(onOff(DefterdarAyar.minimap))
+  end)
+  row("Item Tooltip'inde daha önce alanları göster", -82)
+  tipButton = button(opts, "", 90, 474, -82, function()
+    DefterdarAyar.tooltip = not DefterdarAyar.tooltip
+    tipButton:SetText(onOff(DefterdarAyar.tooltip))
+  end)
+  row("Item Tooltip'inde gösterilecek kayıt sayısı", -116)
+  local amount = label(opts, "GameFontHighlight", "")
+  amount:SetPoint("TOP", opts, "TOPLEFT", 519, -121)
+  local function step(delta)
+    DefterdarAyar.adet = math.max(1, math.min(20, DefterdarAyar.adet + delta))
+    amount:SetText(DefterdarAyar.adet)
+  end
+  button(opts, "-", 26, 474, -116, function() step(-1) end)
+  button(opts, "+", 26, 538, -116, function() step(1) end)
+  opts.hintText = "Minimap butonu kapalıyken /defterdar ile açabilirsin."
+  opts.hint = label(opts, "GameFontNormalSmall", opts.hintText, RENK.soluk)
+  opts.hint:SetPoint("BOTTOM", 0, 14)
+  local askButton
+  row("Loot düşünce tür sor (SR, MS, OS, DE)", -150)
+  askButton = button(opts, "", 90, 474, -150, function()
+    DefterdarAyar.sor = not DefterdarAyar.sor
+    askButton:SetText(onOff(DefterdarAyar.sor))
+  end)
+  row("Dil", -184)
+  local langMenu = CreateFrame("Frame", nil, opts)
+  langMenu:SetSize(90, 42)
+  langMenu:SetPoint("TOPLEFT", 474, -206)
+  langMenu:SetFrameStrata("TOOLTIP")
+  langMenu:EnableMouse(true)
+  fill(langMenu, RENK.baslik)
+  overlays[#overlays + 1] = langMenu
+  langMenu:Hide()
+  local langButton = button(opts, DefterdarAyar.dil == "en" and "English" or "Türkçe", 90, 474, -184, function()
+    langMenu:SetShown(not langMenu:IsShown())
+  end)
+  for k, choice in ipairs({ { "tr", "Türkçe" }, { "en", "English" } }) do
+    button(langMenu, choice[2], 90, 0, -(k - 1) * 21, function()
+      langMenu:Hide()
+      setLanguage(choice[1])
+    end)
+  end
+  opts:SetScript("OnHide", function() langMenu:Hide() end)
+  row("Tema", -218)
+  button(opts, DefterdarAyar.tema == "modern" and "Modern" or "Klasik", 90, 474, -218, function()
+    setTheme(DefterdarAyar.tema == "modern" and "klasik" or "modern")
+  end)
+
+  local sayButton
+  row("SR'li itemleri otomatik duyur (Raid Lideriyken)", -252)
+  sayButton = button(opts, "", 90, 474, -252, function()
+    DefterdarAyar.duyur = not DefterdarAyar.duyur
+    sayButton:SetText(onOff(DefterdarAyar.duyur))
+  end)
+
+  row("Roll süresi (saniye)", -286)
+  local seconds = label(opts, "GameFontHighlight", "")
+  seconds:SetPoint("TOP", opts, "TOPLEFT", 519, -291)
+  local function stepTime(delta)
+    DefterdarAyar.sure = math.max(0, math.min(60, DefterdarAyar.sure + delta))
+    seconds:SetText(DefterdarAyar.sure > 0 and DefterdarAyar.sure or T("Süresiz"))
+  end
+  button(opts, "-", 26, 460, -286, function() stepTime(-5) end)
+  button(opts, "+", 26, 552, -286, function() stepTime(5) end)
+
+  local drawLeaders, _, wheelLeaders = makeList(opts, "Raid Liderleri (Karakter Adı ve Soyadı)", 16, function()
+    local data = {}
+    for name in pairs(LIDERLER) do 
+      data[#data + 1] = { key = name, text = name }
+      local why = blocked(name)
+      if why then
+        data[#data].text = "|cffff5555" .. name .. T(why == "rank" and "  (rütbe yetersiz)" or "  (guild'de yok)") .. "|r"
+      end
+    end
+    table.sort(data, function(a, b) return a.key < b.key end)
+    return data
+  end, function(name)
+    local problem = addLeader(name)
+    if not problem then sync() end
+    return problem
+  end, function(name) LIDERLER[name] = nil end)
+
+  local drawIgnored, ignoreBox, wheelIgnored = makeList(opts, "Yoksayılan Item (ID veya Item Link)", 300, function()
+    local data = {}
+    for key, text in pairs(DefterdarYoksay) do data[#data + 1] = { key = key, text = text } end
+    table.sort(data, function(a, b) return a.text < b.text end)
+    return data
+  end, function(text)
+    local id = text:match("item:(%d+)") or text:match("^%d+$")
+    local name = text:match("%[(.-)%]") or (id and C_Item.GetItemNameByID(tonumber(id))) or text
+    DefterdarYoksay[id or name:lower()] = name
+  end, function(key) DefterdarYoksay[key] = nil end)
+  linkBoxes[#linkBoxes + 1] = ignoreBox
+  opts:SetScript("OnMouseWheel", function(_, delta)
+    wheelLeaders(delta)
+    wheelIgnored(delta)
+  end)
+
+  local showBackup = makeBackup(win)
+  button(opts, "Yedek Al / Yedekten Yükle", 190, 200, -532, function()
+    opts:Hide()
+    showBackup()
+  end)
+
+  openSettings = function()
+    if opts:IsShown() then opts:Hide() return end
+    form:Hide()
+    confirm:Hide()
+    exp:Hide()
+    opts.hint:SetText(T(opts.hintText))
+    drawLeaders()
+    drawIgnored()
+    mapButton:SetText(onOff(DefterdarAyar.minimap))
+    tipButton:SetText(onOff(DefterdarAyar.tooltip))
+    askButton:SetText(onOff(DefterdarAyar.sor))
+    sayButton:SetText(onOff(DefterdarAyar.duyur))
+    stepTime(0)
+    step(0)
+    opts:Show()
+  end
+  local gear = button(win, "", 22, 0, 0, openSettings, RENK.baslik)
+  -- disli simgesi, kapatma tusunun solunda
+  gear:ClearAllPoints()
+  gear:SetPoint("TOPRIGHT", -34, -5)
+  local cog = gear:CreateTexture(nil, "ARTWORK")
+  cog:SetTexture("Interface\\Buttons\\UI-OptionsButton")
+  cog:SetSize(14, 14)
+  cog:SetPoint("CENTER")
+
+  local undoButton = button(win, "", 300, 618, -466, function()
+    local e = table.remove(deleted)
+    e.d = 0
+    change(e)
+  end)
+
+  local empty = label(win, "GameFontNormal", "", RENK.soluk)
+  empty:SetPoint("CENTER", 0, -40)
+
+  local draw = refresh
+  refresh = function()
+    draw()
+    win.showPending()
+    local any = false
+    for _, e in ipairs(DefterdarKayitlar) do any = any or (e.d == 0 and e.k ~= "LP") end
+    empty:SetShown(#list == 0)
+    empty:SetText(T(any and "Bu filtrelere uyan kayıt yok" or "Veri yok"))
+    -- yesil: gecerli bir liste yuklu
+    srButton:SetText(srActive() and "|cff55dd55Soft Reserve Import|r" or "Soft Reserve Import")
+    missButton:SetShown(missing > 0 or missingOnly)
+    missButton:SetText(missingOnly and T("Tümünü göster") or "|cffffaa33" .. string.format(T("Türsüz: %d"), missing) .. "|r")
+    -- senkronla geri gelmis kayit icin "geri al" gosterme
+    while deleted[1] and deleted[#deleted].d == 0 do table.remove(deleted) end
+    local gone = deleted[#deleted]
+    undoButton:SetShown(gone ~= nil)
+    if gone then undoButton:SetText(string.format(T("Geri al: %s - %s"), gone.p, gone.n)) end
+    footer:SetText(string.format(T("%d Kayıt"), #list) ..
+      (#list > SATIR and string.format(T("  |  %d-%d arası"), offset + 1, offset + SATIR) or ""))
+  end
+
+  search:SetScript("OnTextChanged", function() offset = 0 refresh() end)
+  win:EnableMouseWheel(true)
+  win:SetScript("OnMouseWheel", function(_, delta) offset = offset - delta * 3 refresh() end)
+  win:Hide()
+end
+
+-- Item tooltip'ine bu item'i kimlerin aldigini ekle
+local function onTooltip(tooltip, data)
+  if tooltip ~= GameTooltip and tooltip ~= ItemRefTooltip then return end
+  local id = data and data.id
+  if not id or (issecretvalue and issecretvalue(id)) then return end
+  local _, count, names = reservers(id)
+  if #names > 0 then
+    tooltip:AddLine(" ")
+    tooltip:AddLine("Defterdar - SR (" .. count .. ")")
+    for _, line in ipairs(names) do tooltip:AddLine(line, 1, 1, 1) end
+  end
+  if not DefterdarAyar.tooltip then return end
+  local found = {}
+  for _, e in ipairs(DefterdarKayitlar) do
+    if e.i == id and e.d == 0 then found[#found + 1] = e end
+  end
+  if #found == 0 then return end
+  table.sort(found, function(a, b) return a.t > b.t end)
+  tooltip:AddLine(" ")
+  tooltip:AddLine("Defterdar - " .. T("alanlar") .. " (" .. #found .. ")")
+  for k = 1, math.min(#found, DefterdarAyar.adet) do
+    local tag = found[k].k and found[k].k ~= "-" and ("  " .. found[k].k) or ""
+    tooltip:AddDoubleLine(painted(found[k].p), date("%d.%m.%Y", found[k].t) .. tag, 1, 1, 1, 0.7, 0.7, 0.7)
+  end
+end
+
+local function toggleWindow()
+  if not win then buildWindow() end
+  win:SetShown(not win:IsShown())
+  refresh()
+end
+
+-- dil ya da tema degisince pencereler bastan kurulur (reload gerekmez)
+local function rebuild()
+  local point, _, relative, x, y = win:GetPoint()
+  win:Hide()
+  win, refresh, recordButton = nil, nil, nil
+  if askFrame then
+    askFrame:Hide()
+    askFrame = nil
+  end
+  if dropFrame then
+    dropFrame:Hide()
+    dropFrame = nil
+  end
+  rollFrame, giveFrame = nil, nil
+  srWindow = nil
+  wipe(linkBoxes)
+  wipe(overlays)
+  toggleWindow()
+  if point then
+    win:ClearAllPoints()
+    win:SetPoint(point, UIParent, relative, x, y)
+  end
+  openSettings()
+end
+
+setLanguage = function(language)
+  if (DefterdarAyar.dil or "tr") == language then return end
+  DefterdarAyar.dil = language
+  rebuild()
+end
+
+setTheme = function(name)
+  DefterdarAyar.tema = name
+  RENK = TEMALAR[name]
+  rebuild()
+end
+
+-- ---------- Minimap butonu (surukleyerek yeri degisir) ----------
+local function buildMinimapButton()
+  mini = CreateFrame("Button", "DefterdarMinimapButton", Minimap)
+  mini:SetSize(31, 31)
+  mini:SetFrameStrata("MEDIUM")
+  mini:SetFrameLevel(8)
+  local icon = mini:CreateTexture(nil, "BACKGROUND")
+  icon:SetTexture("Interface\\AddOns\\Defterdar\\icon")
+  icon:SetSize(20, 20)
+  icon:SetPoint("TOPLEFT", 6, -5)
+  icon:SetTexCoord(0, 1, 0, 1)
+  local ring = mini:CreateTexture(nil, "OVERLAY")
+  ring:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
+  ring:SetSize(53, 53)
+  ring:SetPoint("TOPLEFT")
+
+  local function place()
+    local angle = math.rad(DefterdarAyar.aci)
+    local radius = Minimap:GetWidth() / 2 + 8
+    mini:ClearAllPoints()
+    mini:SetPoint("CENTER", Minimap, "CENTER", math.cos(angle) * radius, math.sin(angle) * radius)
+  end
+  local function drag()
+    local mx, my = Minimap:GetCenter()
+    local scale = Minimap:GetEffectiveScale()
+    local x, y = GetCursorPosition()
+    DefterdarAyar.aci = math.deg(math.atan2(y / scale - my, x / scale - mx))
+    place()
+  end
+
+  mini:RegisterForDrag("LeftButton")
+  mini:SetScript("OnDragStart", function(self) self:SetScript("OnUpdate", drag) end)
+  mini:SetScript("OnDragStop", function(self) self:SetScript("OnUpdate", nil) end)
+  local function tip(self)
+    GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+    GameTooltip:ClearLines()
+    GameTooltip:AddLine("Defterdar")
+    GameTooltip:AddLine(T("Tıkla: aç / kapat"), 1, 1, 1)
+    GameTooltip:AddLine(T("Sağ tık: kayıt aç / kapat"), 1, 1, 1)
+    GameTooltip:AddLine(recordState(), 1, 1, 1)
+    GameTooltip:Show()
+  end
+  mini:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+  mini:SetScript("OnClick", function(self, mouse)
+    if mouse == "RightButton" then
+      toggleRecording()
+      tip(self)
+    else
+      toggleWindow()
+    end
+  end)
+  mini:SetScript("OnEnter", tip)
+  mini:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  place()
+  mini:SetShown(DefterdarAyar.minimap)
+end
+
+C_Timer.NewTicker(0.2, tickRoll)
+
+local f = CreateFrame("Frame")
+f:RegisterEvent("ADDON_LOADED")
+f:SetScript("OnEvent", function(_, event, ...)
+  if event == "ADDON_LOADED" then
+    if ... ~= "Defterdar" then return end
+    DefterdarKayitlar = DefterdarKayitlar or {}
+    DefterdarLiderler = DefterdarLiderler or {}
+    DefterdarAyar = DefterdarAyar or {}
+    DefterdarYoksay = DefterdarYoksay or {}
+    for key, value in pairs({ minimap = true, aci = 200, tooltip = true, adet = 10, sor = true, duyur = false, sure = 15, tema = "klasik" }) do
+      if DefterdarAyar[key] == nil then DefterdarAyar[key] = value end
+    end
+    RENK = TEMALAR[DefterdarAyar.tema] or TEMALAR.klasik
+    DefterdarAyar.son = DefterdarAyar.son or {}   -- officer -> son yanit zamani
+    buildMinimapButton()
+    if DefterdarKapali then print(T("Defterdar: loot kaydı KAPALI, açmak için /defterdar")) end
+    LIDERLER = {}
+    for name in pairs(DefterdarLiderler) do LIDERLER[shortName(name)] = true end
+    DefterdarLiderler = LIDERLER
+    C_ChatInfo.RegisterAddonMessagePrefix(PREFIX)
+    if TooltipDataProcessor then
+      TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, onTooltip)
+    end
+    f:RegisterEvent("CHAT_MSG_LOOT")
+    f:RegisterEvent("CHAT_MSG_ADDON")
+    f:RegisterEvent("CHAT_MSG_RAID_WARNING")
+    f:RegisterEvent("LOOT_READY")
+    f:RegisterEvent("CHAT_MSG_SYSTEM")
+    f:RegisterEvent("START_LOOT_ROLL")
+    if IsInGuild() then C_GuildInfo.GuildRoster() end
+    C_Timer.After(10, sync)
+  elseif event == "CHAT_MSG_LOOT" then
+    local msg, _, _, _, player = ...
+    onLoot(msg, player)
+  elseif event == "CHAT_MSG_SYSTEM" then
+    onRoll((...))
+  elseif event == "LOOT_READY" then
+    onLootWindow()
+  elseif event == "CHAT_MSG_RAID_WARNING" then
+    onAnnounce((...))
+  elseif event == "START_LOOT_ROLL" then
+    onAnnounce(GetLootRollItemLink and GetLootRollItemLink((...)))
+  else
+    local prefix, msg, channel, sender = ...
+    if prefix == PREFIX then onSync(msg, channel, sender) end
+  end
+end)
+
+SLASH_DEFTERDAR1 = "/defterdar"
+SLASH_DEFTERDAR2 = "/dd"
+SlashCmdList.DEFTERDAR = function(q)
+  q = strtrim(q)
+  if q:lower() == "sync" then sync() return end
+  if q:lower() == "sr" then openSR() return end
+  if q:lower() == "test" then
+    testMode = not testMode
+    print(T(testMode and "Defterdar: TEST AÇIK - yeşil ve üstü her loot kaydedilir" or "Defterdar: test kapalı"))
+    return
+  end
+  local cmd, name = q:match("^lider%s*(%S*)%s*(.-)$")
+  if cmd then
+    if cmd == "ekle" and name ~= "" then
+      local problem = addLeader(name)
+      if problem then print("Defterdar: " .. problem) end
+    end
+    if cmd == "sil" then LIDERLER[shortName(name)] = nil end
+    local names = {}
+    for k in pairs(LIDERLER) do names[#names + 1] = k end
+    print(T("Defterdar liderleri: ") .. table.concat(names, ", "))
+    return
+  end
+  toggleWindow()
+end
