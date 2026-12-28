@@ -42,9 +42,19 @@ local function whisperName(name)
   return (name:gsub(" ", "-", 1))
 end
 
+-- ---------- Demo modu (/defterdar demo) ----------
+-- Hayali kayitlar, reserve listesi ve grup yalnizca bu tabloda durur: kaydedilen veriye yazilmaz,
+-- demo acikken sohbete ve diger officer'lara hicbir sey gitmez
+local demo, demoRolls, stopDemo
+
+local function book() return demo and demo.records or DefterdarKayitlar end
+local function srList() if demo then return demo.sr end return DefterdarSR end
+local function raidName() return demo and demo.raid or (GetInstanceInfo()) end
+
 local queue, queued, lastRequest, heard = {}, {}, {}, {}
 
 local function enqueue(msg, to, first)
+  if demo then return end
   local key = to .. "\t" .. msg
   if queued[key] then return end   -- ayni mesaj zaten bekliyor
   queued[key] = true
@@ -106,6 +116,18 @@ local function target(name)
 end
 
 local EN = {
+  ["Defterdar: roll gizlendi ama sürüyor, geri açmak için yeşil %s butonuna bas"] = "Defterdar: roll hidden but still running, press the green %s button to bring it back",
+  ["Defterdar: loot ekranı gizlendi, hiçbir şey silinmedi. Geri açmak için bosa tıkla ya da /dd loot yaz"] = "Defterdar: loot window hidden, nothing was removed. To bring it back, open the corpse again or type /dd loot",
+  ["Roll'u sil"] = "Discard rolls", ["Bu item için atılan %d roll silinecek, emin misin?"] = "%d rolls for this item will be discarded. Are you sure?",
+  ["Defterdar: bekleyen item yok"] = "Defterdar: no items waiting",
+  ["Demo modu"] = "Demo mode", ["Demoyu kapat"] = "Close demo",
+  ["Defterdar: demo açıkken yedek alınamaz, önce demoyu kapat"] = "Defterdar: no backup while the demo is on, close the demo first",
+  ["Defterdar: demo kapandı, kendi kayıtların geri geldi"] = "Defterdar: demo closed, your own records are back",
+  ["Defterdar: demo raid grubundayken açılamaz"] = "Defterdar: the demo cannot start while you are in a raid group",
+  ["Defterdar: DEMO AÇIK - her şey uydurma, kimseye gitmez. SR'a bas, istersen /roll ile katıl"] = "Defterdar: DEMO ON - everything is made up and nothing is sent. Press SR, and /roll to join in",
+  ["Defterdar: kayıtları, kaybedenleri ve puanları görmek için: /dd"] = "Defterdar: to see records, losses and points: /dd",
+  ["Defterdar: bir hafta ileri: /dd demo raid ; kapatmak için: /dd demo"] = "Defterdar: skip one week: /dd demo raid ; to close: /dd demo",
+  ["Defterdar: demo, yeni raid. Verdiğin puanlar artık roll'lara eklenir"] = "Defterdar: demo, new raid. Points you gave now count on rolls",
   ["Kaybedenleri temizle"] = "Clear losses", ["%d kayıp listeden silinecek, emin misin?"] = "%d losses will be removed. Are you sure?",
   ["Verilen puanlar korunur."] = "Points already given are kept.", ["Dikkat: %d kaybın puanı verilmedi, puansız silinecek!"] = "Careful: %d losses have no points yet and will be removed without them!",
   ["Sonuç: "] = "Result: ", ["Sonuç (eşitlik): "] = "Result (tie): ",
@@ -272,8 +294,29 @@ local EN = {
   ["Dil"] = "Language",
 }
 
+-- bazi yazi tiplerinde s ve g'nin Turkce halleri yok, kutu gorunur. Harf varsa genisligi
+-- noktasiz haliyle aynidir, kutununki farklidir ; harf yoksa yerine duz s ve g yazilir
+local DUZ = { ["ş"] = "s", ["ğ"] = "g", ["Ş"] = "S", ["Ğ"] = "G" }
+local eksik, olcu
+local function plainText(text)
+  if not text:find("[\196\197]") then return text end
+  if eksik == nil then
+    olcu = olcu or UIParent:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    local function width(char)
+      olcu:SetText(char:rep(10))
+      return olcu:GetStringWidth() or 0
+    end
+    local s, g = width("s"), width("g")
+    if s > 0 then eksik = math.abs(width("ş") - s) > 1 or math.abs(width("ğ") - g) > 1 end
+    olcu:SetText("")
+    olcu:Hide()
+  end
+  if not eksik then return text end
+  return (text:gsub("[\196\197][\128-\191]", DUZ))
+end
+
 local function T(text)
-  return (DefterdarAyar and DefterdarAyar.dil == "en" and EN[text]) or text
+  return (DefterdarAyar and DefterdarAyar.dil == "en" and EN[text]) or plainText(text)
 end
 
 -- lideri guild listesinde arar; buyuk/kucuk harf farkini duzeltir, sorun varsa mesaj doner
@@ -298,7 +341,7 @@ end
 local win, refresh, mini, recordButton
 local lastStage = {}   -- item -> { son duyurulan asama, zaman }
 local given = {}       -- item -> { "Ver" ile verilen kisi, asama, zaman }
-local setLanguage, setTheme, openSettings, linkHooked, ask, drawAsk, dropTaken
+local setLanguage, setTheme, openSettings, linkHooked, ask, drawAsk, dropTaken, toggleDemo
 local deleted = {}   -- bu oturumda silinenler (geri al)
 local testMode = false   -- /defterdar test ; kaydedilmez, /reload ile kapanir
 
@@ -352,7 +395,7 @@ local function nameKey(name)
 end
 
 local function srActive()
-  return DefterdarSR and GetServerTime() - DefterdarSR.t < SR_OMUR
+  return srList() and GetServerTime() - srList().t < SR_OMUR
 end
 
 -- "Death Knight" -> DEATHKNIGHT ; bilinmeyen sinif nil
@@ -364,6 +407,10 @@ end
 -- gruptakilerin adlari ; ikinci deger ad -> sinif
 local function groupNames()
   local out, classes = {}, {}
+  if demo then
+    for name, class in pairs(demo.group) do out[#out + 1], classes[name] = name, class end
+    return out, classes
+  end
   local unit = IsInRaid() and "raid" or "party"
   for k = 1, GetNumGroupMembers() do
     local name = unitName(unit .. k)
@@ -403,7 +450,7 @@ local function painted(name)
     for who, class in pairs(classes) do classCache[nameKey(who)] = class end
   end
   local key = nameKey(name)
-  return tint(name, classCache[key] or (DefterdarSR and DefterdarSR.classes and DefterdarSR.classes[key]))
+  return tint(name, classCache[key] or (srList() and srList().classes and srList().classes[key]))
 end
 
 -- yalnizca ad yazan mesajlarda gruptaki tek "Ad Soyad" bulunur
@@ -423,9 +470,9 @@ end
 -- listedeki anahtar: tam ad; sitede soyad yazilmadiysa ve grupta o adla tek kisi varsa ilk ad
 local function srKey(player, group)
   local full = nameKey(player)
-  if DefterdarSR.names[full] then return full end
+  if srList().names[full] then return full end
   local first = nameKey(player:match("^%S+") or player)
-  if not DefterdarSR.names[first] then return end
+  if not srList().names[first] then return end
   local same = 0
   for _, name in ipairs(group or groupNames()) do
     if nameKey(name:match("^%S+") or name) == first then same = same + 1 end
@@ -434,7 +481,7 @@ local function srKey(player, group)
 end
 
 local function reserved(player, id)
-  local who = srActive() and DefterdarSR.items[id]
+  local who = srActive() and srList().items[id]
   local key = who and srKey(player)
   return key and who[key]
 end
@@ -500,7 +547,7 @@ local function importSR(text)
     end
   end
   if new.count == 0 and not next(new.hard) then return false end
-  DefterdarSR = new
+  if demo then demo.sr = new else DefterdarSR = new end
   return true
 end
 
@@ -522,7 +569,7 @@ end
 -- kisi -> SR ile aldigi son item'in zamani
 local function lastWins()
   local out = {}
-  for _, e in ipairs(DefterdarKayitlar) do
+  for _, e in ipairs(book()) do
     if e.d == 0 and e.k == "SR" then
       local key = nameKey(e.p)
       out[key] = math.max(out[key] or 0, e.t)
@@ -539,7 +586,7 @@ local function lootPoints(raid, night)
     out[key] = out[key] or { p = name, points = 0, t = t, set = 0 }
     return out[key]
   end
-  for _, e in ipairs(DefterdarKayitlar) do
+  for _, e in ipairs(book()) do
     if e.d == 0 and e.k == "LP" and e.t > (wins[nameKey(e.p)] or 0) then
       local one = at(e.p, e.t)
       -- s: raid surerken temizlendiyse o raidde gecerli olan puan (yenisi sonraki raidde baslar)
@@ -547,7 +594,7 @@ local function lootPoints(raid, night)
       if e.t >= one.set then one.set, one.points, one.t = e.t, tonight or tonumber(e.n) or 0, e.t end
     end
   end
-  for _, e in ipairs(DefterdarKayitlar) do
+  for _, e in ipairs(book()) do
     if e.d == 0 and e.k ~= "LP" and not (raid and e.r == raid and nightOf(e.t) == night) then
       eachLoss(e, function(name, _, _, given)
         if not given or e.t <= (wins[nameKey(name)] or 0) then return end
@@ -561,7 +608,7 @@ end
 
 -- su an icinde olunan raidde roll'a eklenecek puan
 local function bonusOf(name, all)
-  all = all or lootPoints((GetInstanceInfo()), nightOf(GetServerTime()))
+  all = all or lootPoints(raidName(), nightOf(GetServerTime()))
   local one = all[nameKey(name)]
   return one and one.points or 0
 end
@@ -569,25 +616,25 @@ end
 -- item'i reserve edenler sinif renginde: once oyundaki, yoksa sitedeki sinif ; donen: tek satir yazi, kisi sayisi, satir satir liste
 local function reservers(id)
   if not srActive() then return "", 0, {} end
-  local hard = DefterdarSR.hard[id]
+  local hard = srList().hard[id]
   local group, classes = groupNames()
   local present, had, class = {}, {}, {}
   for _, name in ipairs(group) do
     local key = srKey(name, group)
     if key then present[key], class[key] = true, classes[name] end
   end
-  for _, e in ipairs(DefterdarKayitlar) do
+  for _, e in ipairs(book()) do
     if e.i == id and e.d == 0 and e.k ~= "DE" then   -- parcalanan item alinmis sayilmaz
       local key = srKey(e.p, group)
       if key then had[key] = true end
     end
   end
   local out = {}
-  local points = lootPoints((GetInstanceInfo()), nightOf(GetServerTime()))
-  for key in pairs(DefterdarSR.items[id] or {}) do
-    local token = class[key] or (DefterdarSR.classes and DefterdarSR.classes[key])
-    local name = tint(DefterdarSR.names[key], token)
-    local bonus = bonusOf(DefterdarSR.names[key], points)
+  local points = lootPoints(raidName(), nightOf(GetServerTime()))
+  for key in pairs(srList().items[id] or {}) do
+    local token = class[key] or (srList().classes and srList().classes[key])
+    local name = tint(srList().names[key], token)
+    local bonus = bonusOf(srList().names[key], points)
     if bonus > 0 then name = name .. " |cff55dd55+" .. bonus .. "|r" end
     if had[key] then name = name .. "|cffffaa33" .. T(" (daha önce aldı)") .. "|r" end
     if #group > 1 and not present[key] then name = name .. "|cff7a8090" .. T(" (grupta yok)") .. "|r" end
@@ -606,12 +653,12 @@ local function reservers(id)
 end
 
 local function find(r)
-  for _, e in ipairs(DefterdarKayitlar) do
+  for _, e in ipairs(book()) do
     if e.uid == r.uid then return e end
   end
   if r.m == 1 then return end
   -- iki liderin ayni dropu ayri ayri kaydetmesi
-  for _, e in ipairs(DefterdarKayitlar) do
+  for _, e in ipairs(book()) do
     if e.m == 0 and e.op == r.op and e.i == r.i and math.abs(e.t - r.t) < 120 then return e end
   end
 end
@@ -629,7 +676,7 @@ end
 local function merge(r)
   local e = find(r)
   if not e then
-    table.insert(DefterdarKayitlar, r)
+    table.insert(book(), r)
   else
     local uid = e.uid < r.uid and e.uid or r.uid
     -- secilmis tur, "-" ile ezilmez
@@ -681,6 +728,7 @@ local function publish(e)
 end
 
 local function leader()
+  if demo then return me() end
   for k = 1, GetNumGroupMembers() do
     if UnitIsGroupLeader("raid" .. k) then return unitName("raid" .. k) end
   end
@@ -700,7 +748,7 @@ local function create(t, id, player, name, manual, raid, lead, tag)
       return old
     end
   end
-  table.insert(DefterdarKayitlar, e)
+  table.insert(book(), e)
   publish(e)
   return e
 end
@@ -712,7 +760,7 @@ local function change(e)
 end
 
 local function sendHistory(to)
-  for _, e in ipairs(DefterdarKayitlar) do
+  for _, e in ipairs(book()) do
     if e.u > GetServerTime() - GECMIS then
       push(pack(e), to)
       pushLosers(e, to)
@@ -749,19 +797,19 @@ end)
 
 -- loot'u yoneten: raidde yalnizca raid lideri (parti ve tek basina testte herkes)
 local function inCharge()
-  return not IsInRaid() or UnitIsGroupLeader("player")
+  return demo ~= nil or not IsInRaid() or UnitIsGroupLeader("player")
 end
 
 local function onLoot(msg, player)
   if issecretvalue and (issecretvalue(msg) or issecretvalue(player)) then return end
   -- sadece kayit aciksa, raid grubunda ve raid instance icindeyken
-  if DefterdarKapali or not player or player == "" then return end
-  if not testMode and (not IsInRaid() or select(2, IsInInstance()) ~= "raid") then return end
+  if (DefterdarKapali and not demo) or not player or player == "" then return end
+  if not testMode and not demo and (not IsInRaid() or select(2, IsInInstance()) ~= "raid") then return end
   local link = msg:match("(|c.-|Hitem:.-|h|r)")
   if not link then return end
-  local quality = C_Item.GetItemQualityByID(link)
+  local quality = demo and 4 or C_Item.GetItemQualityByID(link)
   local id, name = tonumber(link:match("item:(%d+)")), link:match("%[(.-)%]")
-  local onList = srActive() and (DefterdarSR.items[id] or DefterdarSR.hard[id])
+  local onList = srActive() and (srList().items[id] or srList().hard[id])
   if not quality or (quality < (testMode and 2 or MIN_KALITE) and not onList) then return end
   player = identity(player)
   local losers = dropTaken(id, player)
@@ -777,7 +825,7 @@ local function onLoot(msg, player)
     tag = "MS"
   end
   lastStage[id] = nil   -- sonraki kopya kendi duyurusunu bekler
-  local e = create(GetServerTime(), id, player, name, 0, (GetInstanceInfo()), leader(), tag)
+  local e = create(GetServerTime(), id, player, name, 0, raidName(), leader(), tag)
   if losers and not e.s then
     e.s = losers
     change(e)
@@ -786,6 +834,7 @@ local function onLoot(msg, player)
 end
 
 local function onSync(msg, channel, sender)
+  if demo then return end   -- demo kapaninca yeniden istenir
   if issecretvalue and (issecretvalue(msg) or issecretvalue(sender)) then return end
   sender = shortName(sender)
   if channel ~= "WHISPER" or not LIDERLER[sender] or sender == me() then return end
@@ -941,7 +990,10 @@ local function panel(frame, text)
   line:SetHeight(2)
   frame.title = label(frame, RENK.baslikYazi, text)
   frame.title:SetPoint("TOPLEFT", 14, -9)
-  local close = button(frame, "", 24, 0, 0, function() frame:Hide() end, RENK.baslik, RENK.sil)
+  local close = button(frame, "", 24, 0, 0, function()
+    frame:Hide()
+    if frame.onClose then frame.onClose() end
+  end, RENK.baslik, RENK.sil)
   close:SetHeight(22)
   cross(close, 13)
   close:ClearAllPoints()
@@ -1223,7 +1275,7 @@ local function makeSummary(parent)
   return function(name)
     list, offset = {}, 0
     local count = { SR = 0, MS = 0, OS = 0, DE = 0 }
-    for _, e in ipairs(DefterdarKayitlar) do
+    for _, e in ipairs(book()) do
       if e.d == 0 and e.k ~= "LP" and e.p == name then
         list[#list + 1] = e
         if count[e.k] then count[e.k] = count[e.k] + 1 end
@@ -1270,9 +1322,9 @@ local function openSR()
   local box = pasteBox(f)
 
   local function describe()
-    if not DefterdarSR then return T("softres.it > Gargul Export metnini Ctrl+V ile yapıştır") end
+    if not srList() then return T("softres.it > Gargul Export metnini Ctrl+V ile yapıştır") end
     if not srActive() then return "|cffffaa33" .. T("Liste 24 saati geçti, yenisini yapıştır") .. "|r" end
-    local text = string.format(T("%d oyuncu, %d reserve - %s"), DefterdarSR.players, DefterdarSR.count, date("%d.%m.%Y %H:%M", DefterdarSR.t))
+    local text = string.format(T("%d oyuncu, %d reserve - %s"), srList().players, srList().count, date("%d.%m.%Y %H:%M", srList().t))
     -- isimler oyundakiyle tutuyor mu
     if IsInRaid() then
       local group, matched = groupNames(), 0
@@ -1294,7 +1346,7 @@ local function openSR()
     end
   end)
   button(f, "Listeyi sil", 80, 120, -40, function()
-    DefterdarSR = nil
+    if demo then demo.sr = nil else DefterdarSR = nil end
     status:SetText(describe())
     if refresh then refresh() end
   end, RENK.buton, RENK.sil)
@@ -1312,10 +1364,12 @@ end
 local dropFrame
 local drops, takenAt = {}, {}   -- dusenler: { id, link, n } ; takenAt: son verilme zamani
 
+local dismissed = false         -- X ile gizlendi: dusenler ve roll silinmez
 local announcedAt = {}   -- otomatik duyurulanlar: item -> zaman
 
 -- calm: raid warning yerine raid sohbeti (geri sayim)
 local function say(text, calm)
+  if demo then print("|cffff7f00[Demo]|r " .. text) return end
   if C_ChatInfo.InChatMessagingLockdown and C_ChatInfo.InChatMessagingLockdown() then
     if calm then return end
     print(T("Defterdar: şu an sohbete yazılamıyor, savaş bitince tekrar dene"))
@@ -1330,7 +1384,7 @@ end
 
 -- liste yoksa pencere yalnizca loot'u yonetene acilir (MS / OS roll icin)
 local function tracking()
-  return srActive() or (inCharge() and (IsInRaid() or testMode))
+  return demo ~= nil or srActive() or (inCharge() and (IsInRaid() or testMode))
 end
 
 -- grupta olup item'i reserve edenler, oyundaki adlariyla
@@ -1338,7 +1392,7 @@ end
 local function presentReservers(d)
   if not srActive() then return {} end
   local out, group = {}, groupNames()
-  local who = DefterdarSR.items[d.id] or {}
+  local who = srList().items[d.id] or {}
   for _, name in ipairs(group) do
     local key = srKey(name, group)
     if key and who[key] and not d.won[nameKey(name)] then out[#out + 1] = name end
@@ -1366,6 +1420,7 @@ local function beginRoll(d, stage, names, tie, carried)
   local timed = DefterdarAyar.sure > 0 and not (names and #names < 2)
   roll = { carried = carried or {}, ends = timed and GetTime() + DefterdarAyar.sure or nil, counted = 6, drop = d, stage = stage, allowed = allowed, tie = tie, list = {}, seen = {}, bad = {}, offset = 0, t = GetTime() }
   drawRolls()
+  if demo then demoRolls(names) end
 end
 
 -- ilk 3 kisi, puan eklenmis toplamla: "Sonuç: Ayse Demir 55 (45+10), Mert Kaya 50"
@@ -1449,13 +1504,18 @@ local function tiedValue()
 end
 
 local function gotBefore(name, id)
-  for _, e in ipairs(DefterdarKayitlar) do
+  for _, e in ipairs(book()) do
     if e.i == id and e.d == 0 and e.k ~= "DE" and nameKey(e.p) == nameKey(name) then return true end
   end
 end
 
 -- item'i oyunun Master Loot fonksiyonuyla verir; loot penceresi acik olmali
 local function handOut(d, name, stage)
+  if demo then
+    given[d.id] = { nameKey(name), stage, GetTime() }
+    onLoot(d.link, name)
+    return
+  end
   if not (GiveMasterLoot and GetMasterLootCandidate) then
     print(T("Defterdar: bu grupta Master Loot kullanılamıyor, itemi oyunun menüsünden ver"))
     return
@@ -1572,8 +1632,12 @@ local function buildRolls()
   f:SetScript("OnMouseWheel", function(_, delta)
     if roll then roll.offset = roll.offset - delta drawRolls() end
   end)
-  -- X: izlemeyi birak
-  f:SetScript("OnHide", function(self) if not self:IsShown() then roll = nil end end)
+  -- X yalnizca gizler, roll arkada surer ; item'in yesil butonu geri acar
+  f.onClose = function()
+    if not roll then return end
+    roll.hidden = true
+    print(string.format(T("Defterdar: roll gizlendi ama sürüyor, geri açmak için yeşil %s butonuna bas"), roll.stage))
+  end
   return f
 end
 
@@ -1594,7 +1658,7 @@ drawRolls = function()
   table.sort(waiting, function(a, b) return a.name < b.name end)
   for _, one in ipairs(waiting) do all[#all + 1] = one end
   roll.offset = math.max(0, math.min(roll.offset, #all - #f.rows))
-  local points = lootPoints((GetInstanceInfo()), nightOf(GetServerTime()))
+  local points = lootPoints(raidName(), nightOf(GetServerTime()))
   for k, row in ipairs(f.rows) do
     local place = k + roll.offset
     local one = all[place]
@@ -1622,7 +1686,7 @@ drawRolls = function()
   f.showClock()
   local foot = (#roll.bad > 0 or tied or roll.ends) and 32 or 8
   f:SetSize(360, 40 + math.max(1, math.min(#all, #f.rows)) * 22 + foot)
-  f:Show()
+  f:SetShown(not roll.hidden)
 end
 
 -- sira: once SR, SR yoksa MS, MS de yoksa OS ; asama = "SR", "MS" ya da "OS"
@@ -1643,7 +1707,7 @@ local function announce(d, stage)
   else
     local function line(list) return string.format(T("%s - SR (%d): %s - roll atın"), link, #names, list) .. rollSuffix() end
     local list = ""
-    local points = lootPoints((GetInstanceInfo()), nightOf(GetServerTime()))
+    local points = lootPoints(raidName(), nightOf(GetServerTime()))
     for _, name in ipairs(names) do
       local bonus = bonusOf(name, points)
       if bonus > 0 then name = name .. " (+" .. bonus .. ")" end
@@ -1660,7 +1724,43 @@ local function announce(d, stage)
   beginRoll(d, stage, stage == "SR" and names or nil)
 end
 
-local drawDrops
+local drawDrops, restartFrame
+
+-- roll atilmisken baska bir duyuru onlari siler: once sorulur
+local function pressStage(d, stage)
+  if roll and roll.hidden and roll.drop == d and roll.stage == stage then
+    roll.hidden = nil
+    drawRolls()
+    return
+  end
+  if not (roll and #roll.list > 0) then
+    announce(d, stage)
+    drawDrops()
+    return
+  end
+  if not restartFrame then
+    local f = popup(UIParent, "DefterdarRestart", 420, 150, "Roll'u sil")
+    f.what = label(f, "GameFontHighlight", "")
+    f.what:SetPoint("TOP", 0, -46)
+    f.note = label(f, "GameFontNormalSmall", "")
+    f.note:SetPoint("TOP", 0, -74)
+    button(f, "Evet", 110, 90, -112, function()
+      f:Hide()
+      -- soru acikken item verildiyse artik yapilacak is yok
+      if not tContains(drops, f.d) then return end
+      announce(f.d, f.stage)
+      drawDrops()
+    end, RENK.sil, RENK.silUzeri)
+    button(f, "Hayır", 110, 220, -112, function() f:Hide() end)
+    restartFrame = f
+  end
+  local f = restartFrame
+  f.d, f.stage = d, stage
+  f.what:SetText(roll.drop.link .. "  " .. roll.stage)
+  f.note:SetText("|cffff5555" .. string.format(T("Bu item için atılan %d roll silinecek, emin misin?"), #roll.list) .. "|r")
+  f:Show()
+end
+
 drawDrops = function()
   if #drops == 0 or not tracking() then
     if dropFrame then dropFrame:Hide() end
@@ -1681,13 +1781,12 @@ drawDrops = function()
       local point, _, relative, x, y = self:GetPoint()
       DefterdarAyar.srYer = { point, relative, x, y }
     end)
-    f:SetScript("OnHide", function(self)
-      if self:IsShown() then return end
-      wipe(drops)
-      roll = nil
-      if rollFrame then rollFrame:Hide() end
-    end)
+    f.onClose = function()
+      dismissed = true
+      print(T("Defterdar: loot ekranı gizlendi, hiçbir şey silinmedi. Geri açmak için bosa tıkla ya da /dd loot yaz"))
+    end
     panel(f, "Düşen itemler")
+    if demo then f.title:SetText(T("Düşen itemler") .. "  |cffff5555DEMO|r") end
     f.rows = {}
     dropFrame = f
   end
@@ -1706,8 +1805,7 @@ drawDrops = function()
       row.stages = {}
       for n, stage in ipairs({ "SR", "MS", "OS" }) do
         row.stages[stage] = button(row, stage, 34, 222 + (n - 1) * 37, 3, function()
-          announce(row.drop, stage)
-          drawDrops()
+          pressStage(row.drop, stage)
         end)
       end
       row.names = label(row, "GameFontHighlightSmall", "")
@@ -1741,7 +1839,7 @@ drawDrops = function()
     end
   end
   dropFrame:SetSize(360, 6 - y)
-  dropFrame:Show()
+  dropFrame:SetShown(not dismissed)
 end
 
 -- reserve edilmis ya da kaydedilecek kalitede olan item'ler gosterilir
@@ -1749,7 +1847,7 @@ local function addDrop(link, n)
   local id = tonumber(link:match("item:(%d+)"))
   if not id then return end
   local quality = C_Item.GetItemQualityByID(link)
-  if not (srActive() and (DefterdarSR.items[id] or DefterdarSR.hard[id])) and (quality or 0) < (testMode and 2 or MIN_KALITE) then return end
+  if not demo and not (srActive() and (srList().items[id] or srList().hard[id])) and (quality or 0) < (testMode and 2 or MIN_KALITE) then return end
   for _, d in ipairs(drops) do
     if d.id == id then
       d.n, d.total = math.max(d.n, n), math.max(d.total, n)
@@ -1757,6 +1855,7 @@ local function addDrop(link, n)
     end
   end
   drops[#drops + 1] = { id = id, link = link, n = n, total = n, won = {} }
+  return true
 end
 
 -- loot penceresi acildi: kimin acmasi gerektigi loot yontemine gore degisir
@@ -1767,9 +1866,10 @@ local waitUntil = 0
 
 local function announceNext()
   if GetTime() < waitUntil then return end
-  if roll or not DefterdarAyar.duyur or not IsInRaid() or not UnitIsGroupLeader("player") then return end
+  if roll or not DefterdarAyar.duyur or not (demo or IsInRaid() and UnitIsGroupLeader("player")) then return end
   for _, d in ipairs(drops) do
     if GetTime() - (announcedAt[d.id] or -999) > 300 and #presentReservers(d) > 0 then
+      dismissed = false
       announce(d, "SR")
       drawDrops()
       return
@@ -1779,7 +1879,7 @@ end
 
 local function onLootWindow()
   if not tracking() then return end
-  local seen = {}
+  local seen, here = {}, false
   for slot = 1, GetNumLootItems() do
     local link = GetLootSlotLink(slot)
     if link and not (issecretvalue and issecretvalue(link)) then
@@ -1790,14 +1890,27 @@ local function onLootWindow()
       end
     end
   end
-  for _, one in pairs(seen) do addDrop(one.link, one.n) end
+  local fresh = false   -- bu ceset yeni bir item getirdi mi
+  for _, one in pairs(seen) do fresh = addDrop(one.link, one.n) or fresh end
+  -- gizlenmisken yeni ceset: oncekinden kalan sahipsiz item'ler duser ; ayni ceset kaldigi yerden acilir
+  for k = #drops, 1, -1 do
+    local d = drops[k]
+    if seen[tostring(d.id)] then
+      here = true
+    elseif dismissed and fresh and not (roll and roll.drop == d and GetTime() - roll.t <= 180) then
+      if roll and roll.drop == d then roll = nil end
+      table.remove(drops, k)
+    end
+  end
+  if here then
+    dismissed = false
+    if roll then roll.hidden = nil end
+  end
   table.sort(drops, function(a, b) return a.id < b.id end)
   drawDrops()
   -- onceki cesette sahipsiz kalan eski roll yeni duyuruyu engellemesin
-  if roll and not seen[tostring(roll.drop.id)] and GetTime() - roll.t > 180 then
-    roll = nil
-    drawRolls()
-  end
+  if roll and fresh and not seen[tostring(roll.drop.id)] and GetTime() - roll.t > 180 then roll = nil end
+  drawRolls()
   announceNext()
 end
 
@@ -1807,7 +1920,7 @@ local function onAnnounce(text)
   for link in text:gmatch("|c.-|Hitem:.-|h|r") do
     local id = tonumber(link:match("item:(%d+)"))
     -- "X kazandi: [item]" duyurusu verilen item'i geri getirmesin
-    if GetTime() - (takenAt[id] or -999) > 30 then addDrop(link, 1) end
+    if GetTime() - (takenAt[id] or -999) > 30 and addDrop(link, 1) then dismissed = false end
   end
   drawDrops()
 end
@@ -1880,7 +1993,7 @@ local function makeBackup(parent)
   button(f, "Yedek Al", 100, 14, -40, function()
     local out = {}
     -- sadece listede duran kayitlar; silinenler yedege girmez
-    for _, e in ipairs(DefterdarKayitlar) do
+    for _, e in ipairs(book()) do
       if e.d == 0 then out[#out + 1] = encode(e, "^") end
     end
     box:SetText(table.concat(out, "\n"))
@@ -1889,7 +2002,7 @@ local function makeBackup(parent)
     status:SetText(string.format(T("%d kayıt - Ctrl+C ile kopyalayıp bir dosyaya kaydet"), #out))
   end)
   button(f, "Yedekten Yükle", 100, 120, -40, function()
-    local before, read, bad, back = #DefterdarKayitlar, 0, 0, 0
+    local before, read, bad, back = #book(), 0, 0, 0
     local redraw = refresh
     refresh = nil
     for line in box:GetText():gmatch("[^\r\n]+") do
@@ -1903,7 +2016,7 @@ local function makeBackup(parent)
     end
     refresh = redraw
     refresh()
-    status:SetText(string.format(T("%d satır okundu, %d yeni, %d geri geldi, %d hatalı"), read, #DefterdarKayitlar - before, back, bad))
+    status:SetText(string.format(T("%d satır okundu, %d yeni, %d geri geldi, %d hatalı"), read, #book() - before, back, bad))
   end)
 
   return function()
@@ -1919,7 +2032,7 @@ local function lossesOf(records)
   local out, wins = {}, lastWins()
   -- ayni gece ayni item'i SR ile alanlar: kisi + item + gece -> zaman
   local same = {}
-  for _, e in ipairs(DefterdarKayitlar) do
+  for _, e in ipairs(book()) do
     if e.d == 0 and e.k == "SR" then
       local key = nameKey(e.p) .. e.i .. nightOf(e.t)
       same[key] = math.max(same[key] or 0, e.t)
@@ -2227,7 +2340,7 @@ local function makeRaids(parent, onPick)
   return function()
     raids, offset = {}, 0
     local seen = {}
-    for _, e in ipairs(DefterdarKayitlar) do
+    for _, e in ipairs(book()) do
       if e.d == 0 and e.k ~= "LP" then
         local night = e.t - 6 * 3600
         local key = date("%Y%m%d", night) .. "|" .. (e.r or "-") .. "|" .. (e.l or "-")
@@ -2300,7 +2413,7 @@ local function buildWindow()
   win:SetFrameStrata("DIALOG")
   win:SetToplevel(true)
   win:SetSize(930, 490)
-  panel(win, "Defterdar  " .. RENK.hexAlt .. T("Raid Item Geçmişi") .. "|r")
+  panel(win, "Defterdar  " .. RENK.hexAlt .. T("Raid Item Geçmişi") .. "|r" .. (demo and "  |cffff5555DEMO|r" or ""))
   local calendar = makeCalendar(win)
   local footer = label(win, "GameFontNormalSmall", "", RENK.soluk)
   footer:SetPoint("BOTTOMLEFT", 14, 10)
@@ -2738,7 +2851,7 @@ local function buildWindow()
     end
     local q = strtrim(search:GetText()):lower()
     list, missing = {}, 0
-    for _, e in ipairs(DefterdarKayitlar) do
+    for _, e in ipairs(book()) do
       if e.d == 0 and (e.k or "-") == "-" then
         missing = missing + 1
         if missingOnly then kept[e] = true end
@@ -2840,7 +2953,7 @@ local function buildWindow()
   lossButton:SetHeight(24)
   win.showPending = function()
     local pending = false
-    for _, one in ipairs(lossesOf(DefterdarKayitlar)) do
+    for _, one in ipairs(lossesOf(book())) do
       if one.e.d == 0 and not one.g then pending = true end
     end
     lossButton:SetText(pending and "|cffffaa33" .. T("Kaybedenler") .. "|r" or T("Kaybedenler"))
@@ -2985,7 +3098,9 @@ local function buildWindow()
   end)
 
   local showBackup = makeBackup(win)
-  button(opts, "Yedek Al / Yedekten Yükle", 190, 200, -532, function()
+  button(opts, demo and "Demoyu kapat" or "Demo modu", 190, 300, -532, function() toggleDemo() end)
+  button(opts, "Yedek Al / Yedekten Yükle", 190, 100, -532, function()
+    if demo then print(T("Defterdar: demo açıkken yedek alınamaz, önce demoyu kapat")) return end
     opts:Hide()
     showBackup()
   end)
@@ -3029,7 +3144,7 @@ local function buildWindow()
     draw()
     win.showPending()
     local any = false
-    for _, e in ipairs(DefterdarKayitlar) do any = any or (e.d == 0 and e.k ~= "LP") end
+    for _, e in ipairs(book()) do any = any or (e.d == 0 and e.k ~= "LP") end
     empty:SetShown(#list == 0)
     empty:SetText(T(any and "Bu filtrelere uyan kayıt yok" or "Veri yok"))
     -- yesil: gecerli bir liste yuklu
@@ -3064,7 +3179,7 @@ local function onTooltip(tooltip, data)
   end
   if not DefterdarAyar.tooltip then return end
   local found = {}
-  for _, e in ipairs(DefterdarKayitlar) do
+  for _, e in ipairs(book()) do
     if e.i == id and e.d == 0 then found[#found + 1] = e end
   end
   if #found == 0 then return end
@@ -3084,7 +3199,7 @@ local function toggleWindow()
 end
 
 -- dil ya da tema degisince pencereler bastan kurulur (reload gerekmez)
-local function rebuild()
+local function rebuild(quiet)
   local point, _, relative, x, y = win:GetPoint()
   win:Hide()
   win, refresh, recordButton = nil, nil, nil
@@ -3096,7 +3211,9 @@ local function rebuild()
     dropFrame:Hide()
     dropFrame = nil
   end
-  rollFrame, giveFrame = nil, nil
+  if giveFrame then giveFrame:Hide() end
+  if restartFrame then restartFrame:Hide() end
+  rollFrame, giveFrame, restartFrame = nil, nil, nil
   srWindow = nil
   wipe(linkBoxes)
   wipe(overlays)
@@ -3105,7 +3222,9 @@ local function rebuild()
     win:ClearAllPoints()
     win:SetPoint(point, UIParent, relative, x, y)
   end
-  openSettings()
+  drawDrops()
+  drawRolls()
+  if not quiet then openSettings() end
 end
 
 setLanguage = function(language)
@@ -3118,6 +3237,139 @@ setTheme = function(name)
   DefterdarAyar.tema = name
   RENK = TEMALAR[name]
   rebuild()
+end
+
+-- ---------- Demo modu ----------
+-- grup ve kayitlar uydurma ; roll'lar gercek kodun icinden gecer
+local function demoLink(id, name)
+  return "|cffa335ee|Hitem:" .. id .. "::::::::60:::::|h[" .. name .. "]|h|r"
+end
+
+demoRolls = function(names)
+  local mine, who = roll, {}
+  if names and #names < 2 then return end
+  if names then
+    for _, name in ipairs(names) do who[#who + 1] = name end
+    if not mine.tie then who[#who + 1] = "Selka Dunmarrow" end   -- SR'i yok: gecersiz roll ornegi
+  else
+    for name in pairs(demo.group) do
+      if math.random(2) == 1 then who[#who + 1] = name end
+    end
+  end
+  for _, name in ipairs(who) do
+    -- kendi roll'unu oyuncu /roll ile atar
+    if name ~= me() then
+      C_Timer.After(1 + math.random() * 7, function()
+        if demo and roll == mine then
+          onRoll(string.format(RANDOM_ROLL_RESULT or "%s rolls %d (%d-%d)", name, math.random(100), 1, 100))
+        end
+      end)
+    end
+  end
+end
+
+local function resetDrops()
+  if giveFrame then giveFrame:Hide() end
+  if restartFrame then restartFrame:Hide() end
+  if dropFrame then dropFrame:Hide() end
+  dismissed = false
+  wipe(drops) wipe(takenAt) wipe(announcedAt) wipe(lastStage) wipe(given) wipe(askList)
+  roll = nil
+  drawRolls()
+  drawAsk()
+end
+
+local function demoDrops()
+  resetDrops()
+  addDrop(demoLink(17068, "Deathbringer"), 2)
+  addDrop(demoLink(17078, "Sapphiron Drape"), 1)
+  addDrop(demoLink(18205, "Eskhandar's Collar"), 1)
+  drawDrops()
+  announceNext()
+end
+
+local function startDemo()
+  local now, my = GetServerTime(), me()
+  local group = { ["Tovik Ashmere"] = "WARRIOR", ["Rulf Stonewick"] = "WARRIOR", ["Brannoc Vale"] = "PALADIN",
+    ["Selka Dunmarrow"] = "ROGUE", ["Oswin Thorne"] = "MAGE", ["Ilsa Greywater"] = "DRUID", ["Dargan Pike"] = "HUNTER",
+    ["Vessa Karn"] = "WARLOCK", ["Maren Estwick"] = "PRIEST" }
+  group[my] = classToken((select(2, UnitClass("player")))) or "WARRIOR"
+  local sr = { t = now, names = {}, classes = {}, items = {}, hard = {}, players = 0, count = 0 }
+  for id, names in pairs({ [17068] = { "Tovik Ashmere", "Rulf Stonewick", "Brannoc Vale", "Dargan Pike", my },
+    [17078] = { "Oswin Thorne", "Vessa Karn", "Maren Estwick" } }) do
+    sr.items[id] = {}
+    for _, name in ipairs(names) do
+      local key = nameKey(name)
+      sr.names[key], sr.classes[key], sr.items[id][key] = name, group[name], true
+      sr.players, sr.count = sr.players + 1, sr.count + 1
+    end
+  end
+  local records = {}
+  -- s: "%d" yerine puanin verildigi zaman
+  local function add(weeks, minutes, player, id, name, tag, losers)
+    local t = now - weeks * 7 * 86400 - minutes * 60
+    records[#records + 1] = { uid = "demo-" .. #records, t = t, u = t, d = 0, m = 0, i = id, op = player, p = player,
+      n = name, r = "Onyxia's Lair", l = my, k = tag, b = my, s = losers and losers:gsub("@", "@" .. t + 60) }
+  end
+  add(2, 9, "Rulf Stonewick", 16963, "Helm of Wrath", "SR", "Tovik Ashmere=41@")
+  add(2, 6, "Ilsa Greywater", 17064, "Shard of the Scale", "MS")
+  add(2, 3, "Oswin Thorne", 16914, "Netherwind Crown", "MS")
+  add(1, 9, "Selka Dunmarrow", 17075, "Vis'kag the Bloodletter", "SR", "Tovik Ashmere=55+5@;Brannoc Vale=38@;Rulf Stonewick=29@")
+  add(1, 6, "Dargan Pike", 16939, "Dragonstalker's Helm", "SR")
+  add(1, 3, "Maren Estwick", 17067, "Ancient Cornerstone Grimoire", "DE")
+  add(0, 3, "Ilsa Greywater", 16900, "Stormrage Cover", "OS")
+  add(0, 2, "Vessa Karn", 18813, "Ring of Binding", "SR", "Oswin Thorne=72;Maren Estwick=15")
+  local old = {}
+  for k, e in ipairs(deleted) do old[k] = e end
+  wipe(deleted)
+  demo = { group = group, sr = sr, records = records, raid = "Onyxia's Lair", deleted = old }
+end
+
+-- pencereler bastan kurulur: acik kalan form demo kaydini gercek deftere tasimasin
+local function redraw()
+  classAt = nil
+  dropFrame, rollFrame = nil, nil
+  if not win then return end
+  local shown = win:IsShown()
+  rebuild(true)
+  win:SetShown(shown)
+end
+
+stopDemo = function()
+  if not demo then return end
+  resetDrops()
+  wipe(deleted)
+  for k, e in ipairs(demo.deleted) do deleted[k] = e end
+  demo = nil
+  redraw()
+  print(T("Defterdar: demo kapandı, kendi kayıtların geri geldi"))
+  sync()
+end
+
+toggleDemo = function()
+  if demo then stopDemo() return end
+  if IsInRaid() then print(T("Defterdar: demo raid grubundayken açılamaz")) return end
+  resetDrops()
+  startDemo()
+  redraw()
+  if win then win:Hide() end   -- ana pencere loot penceresini ortmesin
+  demoDrops()
+  print(T("Defterdar: DEMO AÇIK - her şey uydurma, kimseye gitmez. SR'a bas, istersen /roll ile katıl"))
+  print(T("Defterdar: kayıtları, kaybedenleri ve puanları görmek için: /dd"))
+  print(T("Defterdar: bir hafta ileri: /dd demo raid ; kapatmak için: /dd demo"))
+end
+
+-- bir sonraki raid: butun demo kayitlari bir hafta eskir, verilen puanlar gecerli olur
+local function nextDemoRaid()
+  if not demo then return end
+  local week = 7 * 86400
+  for _, e in ipairs(demo.records) do
+    e.t, e.u = e.t - week, e.u - week
+    if e.s and e.k ~= "LP" then e.s = e.s:gsub("@(%d+)", function(t) return "@" .. (t - week) end) end
+  end
+  if refresh then refresh() end
+  demoDrops()
+  print(T("Defterdar: demo, yeni raid. Verdiğin puanlar artık roll'lara eklenir"))
 end
 
 -- ---------- Minimap butonu (surukleyerek yeri degisir) ----------
@@ -3182,6 +3434,10 @@ C_Timer.NewTicker(0.2, tickRoll)
 local f = CreateFrame("Frame")
 f:RegisterEvent("ADDON_LOADED")
 f:SetScript("OnEvent", function(_, event, ...)
+  -- demoda yalnizca oyuncunun kendi /roll'u dinlenir ; gercek raid baslarsa demo kapanir
+  if demo and event ~= "CHAT_MSG_ADDON" then
+    if IsInRaid() then stopDemo() elseif event ~= "CHAT_MSG_SYSTEM" then return end
+  end
   if event == "ADDON_LOADED" then
     if ... ~= "Defterdar" then return end
     DefterdarKayitlar = DefterdarKayitlar or {}
@@ -3233,6 +3489,16 @@ SlashCmdList.DEFTERDAR = function(q)
   q = strtrim(q)
   if q:lower() == "sync" then sync() return end
   if q:lower() == "sr" then openSR() return end
+  if q:lower() == "loot" then
+    dismissed = false
+    if roll then roll.hidden = nil end
+    drawDrops()
+    drawRolls()
+    if #drops == 0 then print(T("Defterdar: bekleyen item yok")) end
+    return
+  end
+  if q:lower() == "demo" then toggleDemo() return end
+  if q:lower() == "demo raid" then nextDemoRaid() return end
   if q:lower() == "test" then
     testMode = not testMode
     print(T(testMode and "Defterdar: TEST AÇIK - yeşil ve üstü her loot kaydedilir" or "Defterdar: test kapalı"))

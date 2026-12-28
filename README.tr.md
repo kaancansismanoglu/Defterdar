@@ -26,6 +26,7 @@
 - **SR kaybedenler ve loot puanı:** Reserve ettiği iteme roll atıp kaybedenler listelenir, officer tek tıkla +5 verir. Puan sonraki raidden itibaren SR roll'una eklenir, birikir ve SR item'i kazanınca sıfırlanır.
 - **Officer senkronu:** Eklenen, düzeltilen ve silinen kayıtlar seçtiğiniz officer'larla paylaşılır.
 - **Arama ve geçmiş:** Arama, raid ve tarih filtresi, oyuncu ve raid özeti, item tooltip'inde daha önce alanlar.
+- **Demo modu:** Loot, roll, SR kaybedenler ve loot puanını uydurma bir raidde tek başınıza deneyin. Hiçbir şey kaydedilmez ve gönderilmez.
 - **Excel ve Google Sheets çıktısı**, yedek alma ve geri yükleme.
 - **Türkçe ve İngilizce**, Klasik ve Modern tema.
 
@@ -43,10 +44,13 @@
 |---|---|
 | `/defterdar` ya da `/dd` | Pencereyi açar ya da kapatır, minimap butonuyla aynı |
 | `/defterdar sr` | Soft reserve aktarma penceresini açar |
+| `/defterdar loot` | Gizlenen loot ve roll ekranını geri açar |
 | `/defterdar sync` | Hemen senkronlar |
 | `/defterdar lider` | Ekli officer'ları listeler |
 | `/defterdar lider ekle Ad` | Officer ekler |
 | `/defterdar lider sil Ad` | Officer'ı çıkarır |
+| `/defterdar demo` | Demo modu: her şeyi tek başına denemek için uydurma raid. Hiçbir şey kaydedilmez ve gönderilmez |
+| `/defterdar demo raid` | Demoda bir hafta sonraki raide geçer |
 | `/defterdar test` | Test modu: reload'a kadar her yerde yeşil ve üstü loot'u kaydeder |
 
 ## Kurulum

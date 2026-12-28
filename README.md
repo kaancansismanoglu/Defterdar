@@ -26,6 +26,7 @@
 - **SR losses and loot points:** see who rolled on a reserve and lost. An officer can give them +5 with one click. Points count on SR rolls from the next raid on, add up, and reset when the player wins an SR item.
 - **Officer sync:** new, edited and deleted records are shared between the officers you choose.
 - **Search and history:** search, raid and date filters, a summary per player and per raid, and previous winners in item tooltips.
+- **Demo mode:** try drops, rolls, SR losses and loot points alone in a made-up raid. Nothing is saved or sent.
 - **Excel and Google Sheets export**, backup and restore.
 - **English and Turkish**, Classic and Modern themes.
 
@@ -45,10 +46,13 @@
 |---|---|
 | `/defterdar` or `/dd` | Opens or closes the window, same as the minimap button |
 | `/defterdar sr` | Opens the soft reserve import |
+| `/defterdar loot` | Brings back the hidden loot and roll window |
 | `/defterdar sync` | Syncs now |
 | `/defterdar lider` | Lists the officers you sync with |
 | `/defterdar lider ekle Name` | Adds an officer |
 | `/defterdar lider sil Name` | Removes an officer |
+| `/defterdar demo` | Demo mode: a made-up raid to try everything alone. Nothing is saved or sent |
+| `/defterdar demo raid` | Demo: skips to the next raid, a week later |
 | `/defterdar test` | Test mode: logs green and better loot anywhere, until you reload |
 
 ## Install

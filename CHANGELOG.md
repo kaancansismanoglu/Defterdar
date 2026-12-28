@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.7.1
+
+**New**
+
+- **Demo mode:** type `/dd demo` or use the button in the settings. It opens a made-up raid with drops, reserves, rolls, SR losses and loot points, so you can try everything alone. Nothing is saved or sent. `/dd demo raid` skips to the next raid.
+- `/dd loot` brings back a hidden loot window.
+
+**Changed**
+
+- Closing the loot or roll window only hides it. Rolls keep running, and the window comes back when you open the corpse again.
+- Starting a roll over again asks first when players have already rolled.
+
+**Fixed**
+
+- Turkish letters showed as boxes with some fonts. Plain letters are used when the font does not have them.
+
 ## 1.7.0
 
 First public release.
