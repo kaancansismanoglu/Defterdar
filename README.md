@@ -26,6 +26,7 @@
 - **SR losses and loot points:** see who rolled on a reserve and lost. An officer can give them +5 with one click. Points count on SR rolls from the next raid on, add up, and reset when the player wins an SR item.
 - **Officer sync:** new, edited and deleted records are shared between the officers you choose.
 - **Search and history:** search, raid and date filters, a summary per player and per raid, and previous winners in item tooltips.
+- **Party Invite:** paste the result from your raffle site, see who is online, and invite or whisper players one by one. Nothing is sent without a click.
 - **Demo mode:** try drops, rolls, SR losses and loot points alone in a made-up raid. Nothing is saved or sent.
 - **Excel and Google Sheets export**, backup and restore.
 - **English and Turkish**, Classic and Modern themes.
@@ -46,6 +47,7 @@
 |---|---|
 | `/defterdar` or `/dd` | Opens or closes the window, same as the minimap button |
 | `/defterdar sr` | Opens the soft reserve import |
+| `/defterdar party` | Opens Party Invite |
 | `/defterdar loot` | Brings back the hidden loot and roll window |
 | `/defterdar sync` | Syncs now |
 | `/defterdar lider` | Lists the officers you sync with |

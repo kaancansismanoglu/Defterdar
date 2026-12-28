@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.7.2
+
+**New**
+
+- **Party Invite:** the new Party Invite button or `/dd party` opens it. Copy the result from your raffle site and paste it in.
+  - Shows who is online, offline or already in your group. Guild members, friends and group members update on their own. For anyone else, press Check.
+  - Invite and Whisper buttons for each player. Nothing is sent without a click.
+  - Shows whether an invite was declined, not answered, or the player is in another group.
+
+**Changed**
+
+- The buttons and filters in the main window moved slightly to make room for the new button.
+
 ## 1.7.1
 
 **New**

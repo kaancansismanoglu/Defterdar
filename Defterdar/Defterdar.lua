@@ -292,6 +292,33 @@ local EN = {
   ["Defterdar: loot kaydı KAPALI, açmak için /defterdar"] = "Defterdar: loot logging is OFF, type /defterdar to turn it on",
   ["Defterdar liderleri: "] = "Defterdar leaders: ",
   ["Dil"] = "Language",
+  ["Parti Davet"] = "Party Invite",
+  ["Kura listesini yapıştır"] = "Paste the raffle list",
+  ["Liste yapıştır"] = "Paste list",
+  ["Listeyi oku"] = "Read list",
+  ["Siteden kopyala, Ctrl+V ile yapıştır"] = "Copy from the site, paste with Ctrl+V",
+  ["\"Ad Soyad\" bulunamadı"] = "No \"First Last\" found",
+  ["Defterdar: okunamayan satır: %s"] = "Defterdar: could not read line: %s",
+  ["Durum"] = "Status",
+  ["Davet"] = "Invite",
+  ["Sorgula"] = "Check",
+  ["Davet et"] = "Invite",
+  ["Fısılda"] = "Whisper",
+  ["O saatteki durum. Yeniden sormak için tıkla"] = "Status at that time. Click to check again",
+  ["Grupta"] = "In group",
+  ["|cffffd100Davet gitti|r"] = "|cffffd100Invited|r",
+  ["|cffff5555Reddetti|r"] = "|cffff5555Declined|r",
+  ["|cffffaa33Başka grupta|r"] = "|cffffaa33In another group|r",
+  ["|cffffaa33Cevap yok|r"] = "|cffffaa33No answer|r",
+  ["%d kişi   |   online %d   |   grupta %d"] = "%d players   |   online %d   |   in group %d",
+  ["Liste boş: kura sitesinden kopyalayıp Liste yapıştır'a bas"] = "Empty list: copy it from the raffle site and press Paste list",
+  ["Önceki sorgunun cevabı bekleniyor"] = "Waiting for the previous check",
+  ["Cevap gelmedi, birkaç saniye sonra tekrar dene"] = "No answer, try again in a few seconds",
+  ["Soruluyor: %s"] = "Checking: %s",
+  ["Davet için raid lideri ya da assistant olmalısın"] = "You must be raid leader or assistant to invite",
+  ["Davet için parti lideri olmalısın"] = "You must be party leader to invite",
+  ["Defterdar: yeni grup kurulunca loot Group Loot'a döner, Master Loot'u yeniden seç"] = "Defterdar: a new group resets loot to Group Loot, set Master Loot again",
+  ["Defterdar: demo açıkken Parti Davet açılmaz, önce demoyu kapat"] = "Defterdar: Party Invite is off during the demo, close the demo first",
 }
 
 -- bazi yazi tiplerinde s ve g'nin Turkce halleri yok, kutu gorunur. Harf varsa genisligi
@@ -1358,6 +1385,327 @@ local function openSR()
     box:SetFocus()
   end
   srWindow()
+end
+
+-- ---------- Kura listesi ----------
+-- Kura sitesinden yapistirilan isimler: online mi, grupta mi, davet et, fisilda.
+-- Hicbir davet kendiliginden gitmez, her biri bir tiklamadir.
+local kuraFrame, openKura
+do
+  local BEKLE = 70               -- cevapsiz davet bu kadar saniye sonra "cevap yok" sayilir
+  local davet, soru = {}, {}     -- anahtar -> { s, t } ; anahtar -> { on, t } (/who ya da oyunun cevabi)
+  local asking                   -- cevabi beklenen /who: { key, t }
+  local note, noteAt = nil, 0
+  local draw
+
+  -- buyuk/kucuk harf farki sayilmaz, É gibi harfler dahil
+  local function keyOf(name)
+    return (nameKey(name):gsub("\195([\128-\150\152-\158])", function(c) return "\195" .. string.char(c:byte() + 32) end))
+  end
+
+  local function hidden(...)
+    if not issecretvalue then return false end
+    for k = 1, select("#", ...) do
+      if issecretvalue((select(k, ...))) then return true end
+    end
+    return false
+  end
+
+  -- alan "Ad Soyad" ya da "Ad-Soyad" ise "Ad Soyad"
+  local function fullName(field)
+    field = strtrim(field):gsub("^[#%*%-%.]+%s*", ""):gsub("^%d+%s*[%.%)%-]*%s*", ""):gsub("%s+%d+$", "")
+    local first, last = field:match("^([%a\128-\255]+)[%s%-]([%a\128-\255]+)$")
+    if first then return first .. " " .. last end
+  end
+
+  -- metindeki isimler ve okunamayan satirlar
+  local function parse(text)
+    local names, bad, seen = {}, {}, {}
+    text = text:gsub("\r", "\n"):gsub("\194\160", " ")            -- bolunmez bosluk
+      :gsub("\226\128[\147\148]", " - ")                            -- uzun tireler
+      :gsub("[\226-\239][\128-\191][\128-\191]", " ")              -- madde imi, tik, gorunmez karakter
+      :gsub("[\240-\247][\128-\191]+", " ")                        -- emoji
+    for line in text:gmatch("[^\n]+") do
+      local found = false
+      -- virgul, ; ve | birden cok ismi ayirabilir
+      for part in line:gsub("%b()", " "):gsub("%b[]", " "):gmatch("[^,;|]+") do
+        -- sekme, " - " ve : ismin yanindaki bilgiyi (class, puan) ayirir: ilk isim alinir
+        for field in part:gsub("%s+%-%s+", "\t"):gsub(":", "\t"):gmatch("[^\t]+") do
+          local name = fullName((field:gsub("%s+", " ")))
+          if name then
+            found = true
+            if not seen[keyOf(name)] then
+              seen[keyOf(name)] = true
+              names[#names + 1] = name
+            end
+            break
+          end
+        end
+      end
+      if not found and line:find("[%a\128-\255]") then bad[#bad + 1] = strtrim(line) end
+    end
+    return names, bad
+  end
+
+  -- anahtar -> { ad, online, grupta }: grup ve guild'den bilinenler, oyundaki yazimlariyla
+  local function known()
+    local out = {}
+    for k = 1, GetNumGuildMembers() do
+      local full, _, _, _, _, _, _, _, online = GetGuildRosterInfo(k)
+      if full and not hidden(full, online) then
+        local name = shortName(full)
+        out[keyOf(name)] = { name = name, on = online and true or false }
+      end
+    end
+    local function add(unit)
+      local name = unitName(unit)
+      if not name then return end
+      local on = UnitIsConnected(unit)
+      out[keyOf(name)] = { name = name, on = hidden(on) or on and true or false, group = true }
+    end
+    local raid = IsInRaid()
+    for k = 1, GetNumGroupMembers() - (raid and 0 or 1) do add((raid and "raid" or "party") .. k) end
+    add("player")
+    return out
+  end
+
+  -- online mi: true, false ya da nil (bilinmiyor) ; ikinci deger: sorularak ogrenildiyse saati
+  local function presence(name, one)
+    if one then return one.on end
+    local friend = C_FriendList.GetFriendInfo(name) or C_FriendList.GetFriendInfo(whisperName(name))
+    if friend and not hidden(friend.connected) then return friend.connected and true or false end
+    local asked = soru[keyOf(name)]
+    if asked then return asked.on, asked.t end
+  end
+
+  local function tell(text)
+    note, noteAt = text, GetTime()
+    if draw then draw() end
+  end
+
+  -- guild'de ve arkadas listesinde olmayanlar icin /who ; oyun yalnizca tiklamayla izin verir
+  local function askWho(name)
+    if asking and GetTime() - asking.t < 5 then return tell(T("Önceki sorgunun cevabı bekleniyor")) end
+    asking = { key = keyOf(name), t = GetTime() }
+    local mine = asking
+    C_FriendList.SetWhoToUi(true)   -- sonuc sohbete yazilmasin
+    C_FriendList.SendWho((WHO_TAG_EXACT or "x-") .. whisperName(name), Enum.SocialWhoOrigin and Enum.SocialWhoOrigin.Item)
+    C_Timer.After(5, function()
+      if asking ~= mine then return end
+      asking = nil
+      C_FriendList.SetWhoToUi(false)
+      tell(T("Cevap gelmedi, birkaç saniye sonra tekrar dene"))
+    end)
+    tell(string.format(T("Soruluyor: %s"), name))
+  end
+
+  local function onWho()
+    if not asking then return end
+    local on = false
+    for k = 1, (C_FriendList.GetNumWhoResults()) do
+      local info = C_FriendList.GetWhoInfo(k)
+      if info and not hidden(info.fullName) and keyOf(shortName(info.fullName)) == asking.key then on = true end
+    end
+    soru[asking.key] = { on = on, t = GetServerTime() }
+    asking, note = nil, nil
+    C_FriendList.SetWhoToUi(false)
+    draw()
+  end
+
+  local function invite(name)
+    if IsInGroup() and not UnitIsGroupLeader("player") and not (IsInRaid() and UnitIsGroupAssistant("player")) then
+      return tell(T(IsInRaid() and "Davet için raid lideri ya da assistant olmalısın" or "Davet için parti lideri olmalısın"))
+    end
+    if not IsInGroup() then print(T("Defterdar: yeni grup kurulunca loot Group Loot'a döner, Master Loot'u yeniden seç")) end
+    davet[keyOf(name)] = { s = "gitti", t = GetTime() }
+    C_PartyInfo.InviteUnit(name)
+    draw()
+  end
+
+  local function whisper(name)
+    local send = ChatFrameUtil and ChatFrameUtil.SendTell or ChatFrame_SendTell
+    send(whisperName(name))
+  end
+
+  local function pattern(global, english)
+    local text = type(global) == "string" and global:find("%s", 1, true) and global or english
+    return "^" .. text:gsub("[%(%)%.%+%-%*%?%[%]%^%$]", "%%%0"):gsub("%%s", "(.+)") .. "$"
+  end
+  local CEVAP = {
+    { pattern(ERR_BAD_PLAYER_NAME_S, "Cannot find player '%s'."), nil, false },
+    { pattern(ERR_CHAT_PLAYER_NOT_FOUND_S, "No player named '%s' is currently playing."), nil, false },
+    { pattern(ERR_DECLINE_GROUP_S, "%s declines your group invitation."), "red", true },
+    { pattern(ERR_ALREADY_IN_GROUP_S, "%s is already in a group."), "baska", true },
+  }
+  local function onReply(text)
+    if hidden(text) or type(text) ~= "string" then return end
+    for _, c in ipairs(CEVAP) do
+      local name = text:match(c[1])
+      if name then
+        local key = keyOf(shortName(name))
+        soru[key] = { on = c[3], t = GetServerTime() }
+        if davet[key] then davet[key] = c[2] and { s = c[2], t = GetTime() } or nil end
+        draw()
+        return
+      end
+    end
+  end
+
+  local DAVET = { gitti = "|cffffd100Davet gitti|r", red = "|cffff5555Reddetti|r",
+    baska = "|cffffaa33Başka grupta|r", cevapsiz = "|cffffaa33Cevap yok|r" }
+
+  local function build()
+    local f = popup(UIParent, "DefterdarKuraFrame", 640, 470, "Parti Davet")
+    kuraFrame = f
+    f:SetFrameStrata("DIALOG")
+    f:SetToplevel(true)
+    f:SetMovable(true)
+    f:SetClampedToScreen(true)
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", f.StartMoving)
+    f:SetScript("OnDragStop", f.StopMovingOrSizing)
+    if not tContains(UISpecialFrames, "DefterdarKuraFrame") then tinsert(UISpecialFrames, "DefterdarKuraFrame") end
+    local info = label(f, "GameFontNormalSmall", "", RENK.soluk)
+    info:SetPoint("TOPRIGHT", -14, -46)
+    local foot = label(f, "GameFontNormalSmall", "", RENK.soluk)
+    foot:SetPoint("BOTTOMLEFT", 14, 12)
+    local rows, offset = {}, 0
+
+    local paste = popup(f, "DefterdarKuraPaste", 440, 380, "Kura listesini yapıştır")
+    local problem = label(paste, "GameFontNormalSmall", "", RENK.soluk)
+    problem:SetPoint("TOPRIGHT", -14, -46)
+    local box = pasteBox(paste)
+    box:SetSize(390, 290)
+    button(paste, "Listeyi oku", 100, 14, -40, function()
+      local names, bad = parse(box:GetText())
+      if #names == 0 then problem:SetText("|cffff5555" .. T("\"Ad Soyad\" bulunamadı") .. "|r") return end
+      DefterdarKura = names
+      wipe(davet)
+      offset, note = 0, nil
+      for k = 1, math.min(#bad, 10) do
+        print(string.format(T("Defterdar: okunamayan satır: %s"), (bad[k]:sub(1, 80):gsub("|", "||"))))
+      end
+      paste:Hide()
+      draw()
+    end)
+    local function openPaste()
+      box:SetText("")
+      problem:SetText(T("Siteden kopyala, Ctrl+V ile yapıştır"))
+      paste:Show()
+      box:SetFocus()
+    end
+    button(f, "Liste yapıştır", 110, 14, -40, openPaste)
+    button(f, "Listeyi sil", 80, 130, -40, function()
+      DefterdarKura = nil
+      wipe(davet)
+      draw()
+    end, RENK.buton, RENK.sil)
+
+    for k, head in ipairs({ { "Karakter", 20 }, { "Durum", 204 }, { "Davet", 318 } }) do
+      label(f, "GameFontNormalSmall", head[1], RENK.soluk):SetPoint("TOPLEFT", head[2], -72)
+    end
+    for k = 1, 15 do
+      local row = CreateFrame("Frame", nil, f)
+      row:SetSize(616, 23)
+      row:SetPoint("TOPLEFT", 12, -88 - (k - 1) * 23)
+      fill(row, { RENK.satir[1], RENK.satir[2], RENK.satir[3], k % 2 == 0 and 0.015 or 0.045 })
+      row.who = label(row, "GameFontHighlight", "")
+      row.who:SetPoint("LEFT", 8, 0)
+      row.who:SetWidth(178)
+      row.who:SetJustifyH("LEFT")
+      row.who:SetWordWrap(false)
+      row.on = label(row, "GameFontHighlightSmall", "")
+      row.on:SetPoint("LEFT", 192, 0)
+      row.state = label(row, "GameFontHighlightSmall", "")
+      row.state:SetPoint("LEFT", 306, 0)
+      -- guild ve arkadas disindakiler: tiklayinca /who ile sorulur
+      row.ask = button(row, "Sorgula", 60, 192, -1, function() askWho(row.name) end)
+      row.again = CreateFrame("Button", nil, row)
+      row.again:SetPoint("LEFT", 192, 0)
+      row.again:SetSize(108, 20)
+      row.again:SetScript("OnClick", function() askWho(row.name) end)
+      row.again:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText(T("O saatteki durum. Yeniden sormak için tıkla"))
+        GameTooltip:Show()
+      end)
+      row.again:SetScript("OnLeave", function() GameTooltip:Hide() end)
+      row.invite = button(row, "Davet et", 76, 412, -1, function() invite(row.name) end)
+      row.tell = button(row, "Fısılda", 70, 494, -1, function() whisper(row.name) end)
+      cross(button(row, "", 22, 586, -1, function()
+        for i, name in ipairs(DefterdarKura or {}) do
+          if name == row.raw then table.remove(DefterdarKura, i) break end
+        end
+        draw()
+      end, RENK.buton, RENK.sil), 9)
+      rows[k] = row
+    end
+    f:EnableMouseWheel(true)
+    f:SetScript("OnMouseWheel", function(_, delta) offset = offset - delta * 3 draw() end)
+
+    draw = function()
+      if not f:IsShown() then return end
+      local names, people, mine = DefterdarKura or {}, known(), keyOf(me())
+      local online, joined = 0, 0
+      offset = math.max(0, math.min(offset, #names - #rows))
+      for k, raw in ipairs(names) do
+        local key = keyOf(raw)
+        local one = people[key]
+        local on, when = presence(raw, one)
+        if on then online = online + 1 end
+        if one and one.group then
+          joined = joined + 1
+          davet[key] = nil
+        end
+        local row = rows[k - offset]
+        if row then
+          local d = davet[key]
+          if d and d.s == "gitti" and GetTime() - d.t > BEKLE then d.s = "cevapsiz" end
+          row.raw, row.name = raw, one and one.name or raw
+          row.who:SetText(k .. ". " .. painted(row.name))
+          row.on:SetText(on == nil and "" or (on and "|cff55dd55" or "|cff999999") .. T(on and "Online" or "Offline") .. "|r"
+            .. (when and RENK.hexSoluk .. " " .. date("%H:%M", when) .. "|r" or ""))
+          row.ask:SetShown(on == nil)
+          row.again:SetShown(when ~= nil)
+          row.state:SetText(one and one.group and "|cff55dd55" .. T("Grupta") .. "|r" or d and T(DAVET[d.s]) or "")
+          row.invite:SetShown(not (one and one.group))
+          row.tell:SetShown(key ~= mine)
+        end
+      end
+      for k, row in ipairs(rows) do row:SetShown(names[k + offset] ~= nil) end
+      info:SetText(string.format(T("%d kişi   |   online %d   |   grupta %d"), #names, online, joined))
+      if note and GetTime() - noteAt > 8 then note = nil end
+      foot:SetText(note or #names == 0 and T("Liste boş: kura sitesinden kopyalayıp Liste yapıştır'a bas")
+        or #names > #rows and string.format("%d-%d / %d", offset + 1, math.min(offset + #rows, #names), #names) or "")
+    end
+
+    f:SetScript("OnShow", function()
+      if IsInGuild() then C_GuildInfo.GuildRoster() end
+      draw()
+    end)
+    f.openPaste = openPaste
+  end
+
+  openKura = function()
+    if demo then print(T("Defterdar: demo açıkken Parti Davet açılmaz, önce demoyu kapat")) return end
+    if not kuraFrame then build() end
+    if kuraFrame:IsShown() then kuraFrame:Hide() return end
+    kuraFrame:Show()
+    kuraFrame:Raise()
+    if not DefterdarKura or #DefterdarKura == 0 then kuraFrame.openPaste() end
+  end
+
+  local events = CreateFrame("Frame")
+  for _, event in ipairs({ "CHAT_MSG_SYSTEM", "WHO_LIST_UPDATE", "GROUP_ROSTER_UPDATE", "GUILD_ROSTER_UPDATE" }) do
+    events:RegisterEvent(event)
+  end
+  events:SetScript("OnEvent", function(_, event, text)
+    if not kuraFrame then return end
+    if event == "CHAT_MSG_SYSTEM" then onReply(text)
+    elseif event == "WHO_LIST_UPDATE" then onWho()
+    else draw() end
+  end)
+  C_Timer.NewTicker(3, function() if kuraFrame then draw() end end)
 end
 
 -- ---------- Dusen itemler ve reserve edenler ----------
@@ -2769,8 +3117,8 @@ local function buildWindow()
   -- ---------- filtreler: raid ve tarih ----------
   local raidFilter
   local missingOnly = false
-  local fFrom = input(win, "Başlangıç", 140, 276, -84)
-  local fTo = input(win, "Bitiş", 140, 428, -84)
+  local fFrom = input(win, "Başlangıç", 140, 244, -84)
+  local fTo = input(win, "Bitiş", 140, 396, -84)
   label(win, "GameFontNormalSmall", "Raid", RENK.soluk):SetPoint("TOPLEFT", 12, -84)
   local menu = CreateFrame("Frame", nil, win)
   menu:SetFrameStrata("FULLSCREEN_DIALOG")
@@ -2794,21 +3142,21 @@ local function buildWindow()
     filtered()
   end
 
-  raidButton = button(win, "Tüm Raidler", 250, 12, -100, function()
+  raidButton = button(win, "Tüm Raidler", 218, 12, -100, function()
     if menu:IsShown() then menu:Hide() return end
     local names = { "Tüm Raidler" }
     for _, name in ipairs(RAIDLER) do names[#names + 1] = name end
     for k = 1, math.max(#names, #options) do
       local option = options[k]
       if not option then
-        option = button(menu, "", 250, 0, -(k - 1) * 21, function(self) choose(self.raid) end)
+        option = button(menu, "", 218, 0, -(k - 1) * 21, function(self) choose(self.raid) end)
         options[k] = option
       end
       option:SetShown(names[k] ~= nil)
       option.raid = k > 1 and names[k] or nil
       option:SetText(T(names[k] or ""))
     end
-    menu:SetSize(250, #names * 21)
+    menu:SetSize(218, #names * 21)
     menu:Show()
   end)
 
@@ -2819,7 +3167,7 @@ local function buildWindow()
   fFrom:SetScript("OnTabPressed", function() fTo:SetFocus() end)
   fTo:SetScript("OnTabPressed", function() fFrom:SetFocus() end)
 
-  button(win, "Temizle", 90, 580, -100, function()
+  button(win, "Temizle", 62, 548, -100, function()
     search:SetText("")
     fFrom:SetText("")
     fTo:SetText("")
@@ -2829,16 +3177,17 @@ local function buildWindow()
 
   -- turu secilmemis kayitlar; isaretlenen satir filtre kapanana kadar listede kalir
   local kept, missing = {}, 0
-  local missButton = button(win, "", 96, 676, -100, function()
+  local missButton = button(win, "", 96, 616, -100, function()
     missingOnly = not missingOnly
     kept = {}
     filtered()
   end)
-  local srButton = button(win, "Soft Reserve Import", 140, 778, -100, function()
+  local srButton = button(win, "Soft Reserve Import", 118, 718, -100, function()
     form:Hide()
     confirm:Hide()
     openSR()
   end)
+  button(win, "Parti Davet", 76, 842, -100, openKura)
 
   refresh = function()
     local first, last = day8(fFrom), day8(fTo)
@@ -3215,6 +3564,10 @@ local function rebuild(quiet)
   if restartFrame then restartFrame:Hide() end
   rollFrame, giveFrame, restartFrame = nil, nil, nil
   srWindow = nil
+  if kuraFrame then
+    kuraFrame:Hide()
+    kuraFrame = nil
+  end
   wipe(linkBoxes)
   wipe(overlays)
   toggleWindow()
@@ -3489,6 +3842,7 @@ SlashCmdList.DEFTERDAR = function(q)
   q = strtrim(q)
   if q:lower() == "sync" then sync() return end
   if q:lower() == "sr" then openSR() return end
+  if q:lower() == "party" then openKura() return end
   if q:lower() == "loot" then
     dismissed = false
     if roll then roll.hidden = nil end
