@@ -116,6 +116,10 @@ local function target(name)
 end
 
 local EN = {
+  ["Kaydedilecek Item'ler"] = "Always Logged Items", ["Item ID veya Item Link"] = "Item ID or item link",
+  ["Mor item'ler zaten kaydedilir. Buraya ayrıca kaydedilecek yeşil ve mavileri ekle."] = "Epic items are always logged. Add the green and blue items to log as well.",
+  ["Birden çok ID'yi virgülle ayır"] = "Separate several IDs with commas", ["Bulunamadı: %s"] = "Not found: %s",
+  ["Listeyi kopyala"] = "Copy list", ["Ctrl+C ile kopyala, diğer officer'lar buraya yapıştırsın"] = "Copy with Ctrl+C, other officers paste it here",
   ["Defterdar: roll gizlendi ama sürüyor, geri açmak için yeşil %s butonuna bas"] = "Defterdar: roll hidden but still running, press the green %s button to bring it back",
   ["Defterdar: loot ekranı gizlendi, hiçbir şey silinmedi. Geri açmak için bosa tıkla ya da /dd loot yaz"] = "Defterdar: loot window hidden, nothing was removed. To bring it back, open the corpse again or type /dd loot",
   ["Roll'u sil"] = "Discard rolls", ["Bu item için atılan %d roll silinecek, emin misin?"] = "%d rolls for this item will be discarded. Are you sure?",
@@ -412,6 +416,11 @@ end
 -- yoksayilan item'ler: anahtar item ID ya da kucuk harfli ad
 local function ignored(id, name)
   return DefterdarYoksay[tostring(id)] or DefterdarYoksay[name:lower()]
+end
+
+-- kalitesi ne olursa olsun kaydedilecek item'ler (Ayarlar > Kaydedilecek Item'ler): id -> ad ya da true
+local function pooled(id)
+  return DefterdarAyar.havuz[id] ~= nil
 end
 
 -- ---------- Soft reserve listesi (softres.it) ----------
@@ -836,8 +845,8 @@ local function onLoot(msg, player)
   if not link then return end
   local quality = demo and 4 or C_Item.GetItemQualityByID(link)
   local id, name = tonumber(link:match("item:(%d+)")), link:match("%[(.-)%]")
-  local onList = srActive() and (srList().items[id] or srList().hard[id])
-  if not quality or (quality < (testMode and 2 or MIN_KALITE) and not onList) then return end
+  local onList = pooled(id) or srActive() and (srList().items[id] or srList().hard[id])
+  if not onList and (quality or 0) < (testMode and 2 or MIN_KALITE) then return end
   player = identity(player)
   local losers = dropTaken(id, player)
   if ignored(id, name) then return end
@@ -2195,7 +2204,7 @@ local function addDrop(link, n)
   local id = tonumber(link:match("item:(%d+)"))
   if not id then return end
   local quality = C_Item.GetItemQualityByID(link)
-  if not demo and not (srActive() and (srList().items[id] or srList().hard[id])) and (quality or 0) < (testMode and 2 or MIN_KALITE) then return end
+  if not demo and not pooled(id) and not (srActive() and (srList().items[id] or srList().hard[id])) and (quality or 0) < (testMode and 2 or MIN_KALITE) then return end
   for _, d in ipairs(drops) do
     if d.id == id then
       d.n, d.total = math.max(d.n, n), math.max(d.total, n)
@@ -2707,8 +2716,10 @@ local function makeRaids(parent, onPick)
 end
 
 -- ---------- Ayarlardaki listeler (liderler, yoksayilanlar) ----------
-local function makeList(parent, title, x, entries, add, remove)
-  local box = input(parent, title, 196, x, -320)
+-- up: liste bu kadar yukarida baslar ; count: satir sayisi
+local function makeList(parent, title, x, entries, add, remove, up, count)
+  up, count = up or 0, count or 7
+  local box = input(parent, title, 196, x, up - 320)
   local rows, offset, data = {}, 0, {}
 
   local function draw()
@@ -2731,13 +2742,13 @@ local function makeList(parent, title, x, entries, add, remove)
     box:SetText("")
     draw()
   end
-  button(parent, "Ekle", 60, x + 204, -336, submit)
+  button(parent, "Ekle", 60, x + 204, up - 336, submit)
   box:SetScript("OnEnterPressed", submit)
 
-  for k = 1, 7 do
+  for k = 1, count do
     local row = CreateFrame("Frame", nil, parent)
     row:SetSize(264, 22)
-    row:SetPoint("TOPLEFT", x, -366 - (k - 1) * 22)
+    row:SetPoint("TOPLEFT", x, up - 366 - (k - 1) * 22)
     fill(row, { RENK.satir[1], RENK.satir[2], RENK.satir[3], k % 2 == 0 and 0.015 or 0.045 })
     row.text = label(row, "GameFontHighlightSmall", "")
     row.text:SetPoint("LEFT", 8, 0)
@@ -2752,7 +2763,99 @@ local function makeList(parent, title, x, entries, add, remove)
   end
   parent:EnableMouseWheel(true)
   return draw, box, function(delta)
-    if rows[1]:IsMouseOver(0, -154, 0, 0) then offset = offset - delta draw() end
+    if rows[1]:IsMouseOver(0, (1 - count) * 22, 0, 0) then offset = offset - delta draw() end
+  end
+end
+
+-- ---------- Kaydedilecek item'ler ----------
+local function makePool(parent)
+  local f = popup(parent, "DefterdarPool", 296, 496, "Kaydedilecek Item'ler")
+  local note = label(f, "GameFontNormalSmall", "Mor item'ler zaten kaydedilir. Buraya ayrıca kaydedilecek yeşil ve mavileri ekle.", RENK.soluk)
+  note:SetPoint("TOPLEFT", 16, -42)
+  note:SetWidth(264)
+  note:SetJustifyH("LEFT")
+  f.hintText = "Birden çok ID'yi virgülle ayır"
+  f.hint = label(f, "GameFontNormalSmall", f.hintText, RENK.soluk)
+  f.hint:SetPoint("BOTTOM", 0, 14)
+  f.hint:SetWidth(270)
+
+  local function nameOf(id)
+    local pool = DefterdarAyar.havuz
+    if pool[id] == true then pool[id] = C_Item.GetItemNameByID(id) or true end
+    return pool[id] ~= true and pool[id] or nil
+  end
+  local draw, box, wheel
+  -- oyunun henuz bilmedigi item'lerin adi sunucudan istenir, birazdan yeniden cizilir
+  local function load()
+    local missing = false
+    for id in pairs(DefterdarAyar.havuz) do
+      if not nameOf(id) then
+        missing = true
+        if C_Item.RequestLoadItemDataByID then C_Item.RequestLoadItemDataByID(id) end
+      end
+    end
+    if missing then C_Timer.After(1.5, function() if f:IsShown() then draw() end end) end
+  end
+
+  draw, box, wheel = makeList(f, "Item ID veya Item Link", 16, function()
+    local data = {}
+    for id in pairs(DefterdarAyar.havuz) do
+      local name = nameOf(id)
+      data[#data + 1] = { key = id, name = name or "", text = (name and name .. "  " or "") .. RENK.hexSoluk .. id .. "|r" }
+    end
+    table.sort(data, function(a, b)
+      if a.name ~= b.name then return a.name < b.name end
+      return a.key < b.key
+    end)
+    return data
+  end, function(text)
+    local ids, bad = {}, {}
+    -- item linki ya da Wowhead adresi ; yoksa duz sayilar
+    for id in text:gmatch("item[:=](%d+)") do ids[#ids + 1] = tonumber(id) end
+    if #ids == 0 then
+      for word in text:gmatch("[^%s,;]+") do
+        local id = word:match("^%d+$")
+        if id then ids[#ids + 1] = tonumber(id) else bad[#bad + 1] = word end
+      end
+    end
+    for k = #ids, 1, -1 do
+      if ids[k] == 0 or C_Item.GetItemInfoInstant and not C_Item.GetItemInfoInstant(ids[k]) then
+        table.insert(bad, 1, tostring(table.remove(ids, k)))
+      end
+    end
+    for _, id in ipairs(ids) do
+      local name = C_Item.GetItemNameByID(id)
+      DefterdarAyar.havuz[id] = name or true
+      -- iki listede birden olmasin: son eklenen gecerli
+      DefterdarYoksay[tostring(id)] = nil
+      if name then DefterdarYoksay[name:lower()] = nil end
+    end
+    draw()
+    load()
+    if #bad > 0 then
+      return string.format(T("Bulunamadı: %s"), (table.concat(bad, ", "):sub(1, 60):gsub("|", "||")))
+    end
+  end, function(id) DefterdarAyar.havuz[id] = nil end, 240, 14)
+  linkBoxes[#linkBoxes + 1] = box
+  f:SetScript("OnMouseWheel", function(_, delta) wheel(delta) end)
+
+  -- diger officer'lar kendi listesine yapistirsin
+  button(f, "Listeyi kopyala", 264, 16, -442, function()
+    local ids = {}
+    for id in pairs(DefterdarAyar.havuz) do ids[#ids + 1] = id end
+    table.sort(ids)
+    if #ids == 0 then return end
+    box:SetText(table.concat(ids, ","))
+    box:SetFocus()
+    box:HighlightText()
+    f.hint:SetText(T("Ctrl+C ile kopyala, diğer officer'lar buraya yapıştırsın"))
+  end)
+  return function()
+    f.hint:SetText(T(f.hintText))
+    box:SetText("")
+    draw()
+    load()
+    f:Show()
   end
 end
 
@@ -3439,6 +3542,7 @@ local function buildWindow()
     local id = text:match("item:(%d+)") or text:match("^%d+$")
     local name = text:match("%[(.-)%]") or (id and C_Item.GetItemNameByID(tonumber(id))) or text
     DefterdarYoksay[id or name:lower()] = name
+    if id then DefterdarAyar.havuz[tonumber(id)] = nil end
   end, function(key) DefterdarYoksay[key] = nil end)
   linkBoxes[#linkBoxes + 1] = ignoreBox
   opts:SetScript("OnMouseWheel", function(_, delta)
@@ -3446,9 +3550,13 @@ local function buildWindow()
     wheelIgnored(delta)
   end)
 
-  local showBackup = makeBackup(win)
-  button(opts, demo and "Demoyu kapat" or "Demo modu", 190, 300, -532, function() toggleDemo() end)
-  button(opts, "Yedek Al / Yedekten Yükle", 190, 100, -532, function()
+  local showBackup, showPool = makeBackup(win), makePool(win)
+  button(opts, "Kaydedilecek Item'ler", 206, 16, -532, function()
+    opts:Hide()
+    showPool()
+  end)
+  button(opts, demo and "Demoyu kapat" or "Demo modu", 130, 444, -532, function() toggleDemo() end)
+  button(opts, "Yedek Al / Yedekten Yükle", 206, 230, -532, function()
     if demo then print(T("Defterdar: demo açıkken yedek alınamaz, önce demoyu kapat")) return end
     opts:Hide()
     showBackup()
@@ -3801,6 +3909,7 @@ f:SetScript("OnEvent", function(_, event, ...)
       if DefterdarAyar[key] == nil then DefterdarAyar[key] = value end
     end
     RENK = TEMALAR[DefterdarAyar.tema] or TEMALAR.klasik
+    DefterdarAyar.havuz = DefterdarAyar.havuz or {}
     DefterdarAyar.son = DefterdarAyar.son or {}   -- officer -> son yanit zamani
     buildMinimapButton()
     if DefterdarKapali then print(T("Defterdar: loot kaydı KAPALI, açmak için /defterdar")) end

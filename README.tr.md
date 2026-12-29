@@ -18,7 +18,7 @@
 
 ## Özellikler
 
-- **Otomatik kayıt:** Raiddeyken epic ve üstü loot chatten kaydedilir. Kayıt kapatılabilir, istenmeyen itemler yoksayılabilir.
+- **Otomatik kayıt:** Raiddeyken epic ve üstü loot chatten kaydedilir. Reserve edilenler ve kendi listenizdeki item'ler her kalitede kaydedilir. Kayıt kapatılabilir, istenmeyen itemler yoksayılabilir.
 - **SR, MS, OS ve DE:** Her kaydın bir türü vardır. Raid lideri roll'u Defterdar'dan açarsa SR ve MS kendiliğinden yazılır, diğer durumlarda küçük bir pencere sorar.
 - **Soft reserve:** Düşen itemi kimlerin reserve ettiği ve daha önce kimin aldığı görünür. Butonla ya da otomatik duyurulabilir.
 - **Roll:** Geri sayım (varsayılan 15 saniye), SR'da yalnızca reserve edenler, geç ve geçersiz roll'lar sayılmaz, eşitlikte tekrar roll, ilk üç raid sohbetine yazılır. Aynı itemden birden fazla düşerse her biri ayrı roll'lanır.

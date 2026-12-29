@@ -18,7 +18,7 @@
 
 ## Features
 
-- **Automatic logging:** epic and better loot is logged from chat while you are in a raid. You can turn logging off or ignore single items.
+- **Automatic logging:** epic and better loot is logged from chat while you are in a raid. Reserved items and items on your own list are logged at any quality. You can turn logging off or ignore single items.
 - **SR, MS, OS and DE:** every record has a type. SR and MS are set automatically when the raid leader runs the roll in Defterdar. Otherwise a small window asks.
 - **Soft reserves:** see who reserved a dropped item and who already got it before. Reserved drops can be announced by button or automatically.
 - **Rolls:** a countdown (15 seconds by default), reservers only for SR, late and invalid rolls left out, tie rerolls, and the top three in raid chat. Several copies of an item are rolled one by one.

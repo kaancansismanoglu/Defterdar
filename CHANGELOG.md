@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.7.3
+
+**New**
+
+- **Always Logged Items:** a new list in the settings. Add the green and blue items you want to log by item ID, item link or Wowhead address. Several IDs can be added at once, separated by commas.
+  - Epic items are logged as before. Green and blue items that are neither on this list nor reserved are still left out.
+  - Items on the list also show up in the loot window, so you can open MS and OS rolls for them.
+  - Copy list copies the IDs, so your officers can paste the same list.
+
+**Fixed**
+
+- A reserved item could be missed when the game had not loaded its data yet.
+
 ## 1.7.2
 
 **New**
