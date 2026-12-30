@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.7.4
+
+**New**
+
+- **Each character has its own loot book.** Records, loot points, raid leaders, the soft reserve list and the item lists are now kept per character, so nothing you do on an alt can change your raid book. Language, theme and other settings are still shared.
+  - After the update, log in with the character you raid with and press Yes when asked to copy your old book. If you missed it, type `/dd aktar`. The old data is kept.
+
+**Changed**
+
+- **Much faster sync:** officers now compare a short summary first and send only the records that differ, instead of the whole history every time.
+- New drops, edits and points go ahead of older records in the queue.
+- Officers without the addon, or who have not added you, are no longer sent any records.
+
+**Important**
+
+- All officers should update. Sync still works with 1.7.3 and older, but at the old speed.
+- Close the game completely before updating.
+
 ## 1.7.3
 
 **New**

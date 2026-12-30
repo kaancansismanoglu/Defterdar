@@ -1,7 +1,8 @@
 ## Interface: 16001
 ## Title: Defterdar
 ## Notes: Raid loot history, soft reserves and officer sync
-## Version: 1.7.3
+## Version: 1.7.4
 ## IconTexture: Interface\AddOns\Defterdar\icon
 ## SavedVariables: DefterdarKayitlar, DefterdarLiderler, DefterdarKapali, DefterdarAyar, DefterdarYoksay, DefterdarSR, DefterdarKura
+## SavedVariablesPerCharacter: DefterdarKarakter
 Defterdar.lua

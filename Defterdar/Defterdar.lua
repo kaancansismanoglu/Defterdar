@@ -47,18 +47,22 @@ end
 -- demo acikken sohbete ve diger officer'lara hicbir sey gitmez
 local demo, demoRolls, stopDemo
 
-local function book() return demo and demo.records or DefterdarKayitlar end
-local function srList() if demo then return demo.sr end return DefterdarSR end
+local function book() return demo and demo.records or DefterdarKarakter.kayitlar end
+local function srList() if demo then return demo.sr end return DefterdarKarakter.sr end
 local function raidName() return demo and demo.raid or (GetInstanceInfo()) end
 
 local queue, queued, lastRequest, heard = {}, {}, {}, {}
 
-local function enqueue(msg, to, first)
+-- oncelik 0: yanit ve ozetler ; 1: yeni olaylar (dusen item, duzeltme, puan) ; 2: gecmis
+local function enqueue(msg, to, level)
   if demo then return end
   local key = to .. "\t" .. msg
   if queued[key] then return end   -- ayni mesaj zaten bekliyor
   queued[key] = true
-  table.insert(queue, first and 1 or #queue + 1, { msg, to, key })
+  level = level or 1
+  local at = #queue + 1
+  while at > 1 and queue[at - 1][4] > level do at = at - 1 end
+  table.insert(queue, at, { msg, to, key, level })
 end
 
 local function dequeue()
@@ -67,7 +71,7 @@ end
 
 -- Mesajlar sadece listedeki liderlere fisiltiyla gider
 local function push(msg, to)
-  if to then enqueue(msg, to) return end
+  if to then enqueue(msg, to, 2) return end
   for name in pairs(LIDERLER) do
     if name ~= me() then enqueue(msg, name) end
   end
@@ -116,6 +120,13 @@ local function target(name)
 end
 
 local EN = {
+  ["Defteri aktar"] = "Move the loot book", ["Eski ortak defter: %d kayıt, %d raid lideri"] = "Old shared book: %d records, %d raid leaders",
+  ["Artık her karakterin defteri ayrı. Eski defter %s karakterine aktarılsın mı? Yalnızca raide girdiğin karakterde Evet de."] = "Each character now has its own book. Copy the old book to %s? Press Yes only on the character you raid with.",
+  ["Daha önce %s karakterine aktarıldı."] = "Already copied to %s.",
+  ["Defterdar: defter %s karakterine aktarıldı"] = "Defterdar: the book was copied to %s",
+  ["Defterdar: bu karakter boş defterle başladı. Sonradan aktarmak için: /dd aktar"] = "Defterdar: this character starts with an empty book. To copy the old one later: /dd aktar",
+  ["Defterdar: bu karakterin defteri ayrı ve boş. Eski defteri buraya almak için: /dd aktar"] = "Defterdar: this character has its own, empty book. To copy the old one here: /dd aktar",
+  ["Defterdar: aktarılacak eski defter yok"] = "Defterdar: there is no old book to copy",
   ["Kaydedilecek Item'ler"] = "Always Logged Items", ["Item ID veya Item Link"] = "Item ID or item link",
   ["Mor item'ler zaten kaydedilir. Buraya ayrıca kaydedilecek yeşil ve mavileri ekle."] = "Epic items are always logged. Add the green and blue items to log as well.",
   ["Birden çok ID'yi virgülle ayır"] = "Separate several IDs with commas", ["Bulunamadı: %s"] = "Not found: %s",
@@ -377,12 +388,12 @@ local deleted = {}   -- bu oturumda silinenler (geri al)
 local testMode = false   -- /defterdar test ; kaydedilmez, /reload ile kapanir
 
 local function recordState()
-  return T(DefterdarKapali and "Kayıt: |cffff5555Kapalı|r" or "Kayıt: |cff55dd55Açık|r")
+  return T(DefterdarKarakter.kapali and "Kayıt: |cffff5555Kapalı|r" or "Kayıt: |cff55dd55Açık|r")
 end
 
 -- menu butonu ve minimap sag tik ayni ayari degistirir (kaydedilir)
 local function toggleRecording()
-  DefterdarKapali = not DefterdarKapali
+  DefterdarKarakter.kapali = not DefterdarKarakter.kapali
   if recordButton then recordButton:SetText(recordState()) end
   print("Defterdar: loot " .. recordState())
 end
@@ -415,12 +426,12 @@ end
 
 -- yoksayilan item'ler: anahtar item ID ya da kucuk harfli ad
 local function ignored(id, name)
-  return DefterdarYoksay[tostring(id)] or DefterdarYoksay[name:lower()]
+  return DefterdarKarakter.yoksay[tostring(id)] or DefterdarKarakter.yoksay[name:lower()]
 end
 
 -- kalitesi ne olursa olsun kaydedilecek item'ler (Ayarlar > Kaydedilecek Item'ler): id -> ad ya da true
 local function pooled(id)
-  return DefterdarAyar.havuz[id] ~= nil
+  return DefterdarKarakter.havuz[id] ~= nil
 end
 
 -- ---------- Soft reserve listesi (softres.it) ----------
@@ -583,7 +594,7 @@ local function importSR(text)
     end
   end
   if new.count == 0 and not next(new.hard) then return false end
-  if demo then demo.sr = new else DefterdarSR = new end
+  if demo then demo.sr = new else DefterdarKarakter.sr = new end
   return true
 end
 
@@ -795,18 +806,138 @@ local function change(e)
   publish(e)
 end
 
-local function sendHistory(to)
+-- ---------- Senkron ----------
+-- Butun gecmis yerine once ozet karsilastirilir:
+--   H adet, toplam   -> "kayitlarimin ozeti bu"
+--   E                <- ayni, is bitti
+--   L parmak izleri  <- farkli: kayit basina 5 harf kimlik + 4 harf icerik
+--   R / S            -> karsi tarafta olmayan ya da farkli kayitlar
+--   G kimlikler      -> bende olmayan ya da farkli olanlari gonder
+-- 1.7.3 ve oncesi H'yi tanimaz, yanit gelmezse eski yontem kullanilir: Q, P ve butun gecmis
+local sendHistory, sync
+local wire = { waiting = {}, modern = {}, asked = {} }   -- officer -> yanit bekleniyor / yeni surum / eski yontem soruldu
+
+do   -- Lua bir dosyada en fazla 200 yerel ada izin verir: yardimcilar bu blokta kalir
+local HARF = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"
+local lists = {}   -- gelen parmak izleri: officer -> parcalar
+
+local function hash(text)
+  local h = 7
+  for k = 1, #text do h = (h * 131 + text:byte(k)) % 1073741789 end
+  return h
+end
+
+local function short(number, size)
+  local out = ""
+  for _ = 1, size do
+    local digit = number % 64
+    out = HARF:sub(digit + 1, digit + 1) .. out
+    number = (number - digit) / 64
+  end
+  return out
+end
+
+-- gun basina yuvarlanir ki iki taraf ayni araligi karsilastirsin
+local function recent(e)
+  local now = GetServerTime()
+  return e.u > now - now % 86400 - GECMIS
+end
+
+local function idOf(e) return short(hash(e.uid), 5) end
+local function printOf(e) return short(hash(encode(e, "^")), 4) end
+
+local function summary()
+  local count, sum = 0, 0
   for _, e in ipairs(book()) do
-    if e.u > GetServerTime() - GECMIS then
-      push(pack(e), to)
-      pushLosers(e, to)
-    end
+    if recent(e) then count, sum = count + 1, (sum + hash(encode(e, "^"))) % 1073741789 end
+  end
+  return count .. "\t" .. sum
+end
+
+local function sendRecord(e, to)
+  push(pack(e), to)
+  pushLosers(e, to)
+end
+
+sendHistory = function(to)
+  for _, e in ipairs(book()) do
+    if recent(e) then sendRecord(e, to) end
   end
 end
 
-local function sync()
-  push("Q")
-  sendHistory()
+-- uzun listeyi 255 bayta sigan parcalara boler
+local function sendParts(head, items, per, to)
+  local total = math.max(1, math.ceil(#items / per))
+  for k = 1, total do
+    enqueue(head .. "\t" .. k .. "/" .. total .. "\t" .. table.concat(items, "", (k - 1) * per + 1, math.min(#items, k * per)), to, 0)
+  end
+end
+
+local function sendList(to)
+  local items = {}
+  for _, e in ipairs(book()) do
+    if recent(e) then items[#items + 1] = idOf(e) .. printOf(e) end
+  end
+  sendParts("L\t" .. math.random(9999), items, 25, to)
+end
+
+local function onList(sender, msg)
+  local round, k, total, text = msg:match("^L\t(%d+)\t(%d+)/(%d+)\t(.*)$")
+  if not round then return end
+  local one = lists[sender]
+  if not one or one.round ~= round then
+    one = { round = round, n = 0 }
+    lists[sender] = one
+  end
+  k, total = tonumber(k), tonumber(total)
+  if not one[k] then one[k], one.n = text, one.n + 1 end
+  if one.n < total then return end
+  lists[sender] = nil
+  local theirs = {}
+  for id, print4 in table.concat(one, "", 1, total):gmatch("(.....)(....)") do theirs[id] = print4 end
+  -- farkli olan iki yone de gider: hangisinin gecerli oldugunu merge secer
+  for _, e in ipairs(book()) do
+    local id = idOf(e)
+    if theirs[id] == printOf(e) then
+      theirs[id] = nil
+    elseif theirs[id] or recent(e) then
+      sendRecord(e, sender)
+    end
+  end
+  local want = {}
+  for id in pairs(theirs) do want[#want + 1] = id end
+  if #want > 0 then sendParts("G", want, 45, sender) end
+end
+
+local function onWanted(sender, msg)
+  local want = {}
+  for id in (msg:match("^G\t%d+/%d+\t(.*)$") or ""):gmatch(".....") do want[id] = true end
+  for _, e in ipairs(book()) do
+    if want[idOf(e)] then sendRecord(e, sender) end
+  end
+end
+
+-- yeni surumun mesajlari ; baska bir mesajsa nil doner
+wire.receive = function(sender, msg)
+  local kind = msg:match("^([HLG])\t") or msg == "E" and msg
+  if not kind then return end
+  wire.modern[sender], wire.waiting[sender], wire.asked[sender] = true, nil, nil
+  if kind == "H" then
+    if msg == "H\t" .. summary() then enqueue("E", sender, 0) else sendList(sender) end
+  elseif kind == "L" then
+    onList(sender, msg)
+  elseif kind == "G" then
+    onWanted(sender, msg)
+  end
+  return true
+end
+
+sync = function()
+  local text = "H\t" .. summary()
+  for name in pairs(LIDERLER) do
+    if name ~= me() then enqueue(text, name, 0) end
+  end
+end
 end
 
 C_Timer.NewTicker(1.1, function()
@@ -824,11 +955,24 @@ C_Timer.NewTicker(1.1, function()
   if not m then return end
   local to = known[m[2]]
   local r = C_ChatInfo.SendAddonMessage(PREFIX, m[1], "WHISPER", to)
-  if r == true or r == 0 then dequeue() end
+  if r == true or r == 0 then
+    if m[1]:sub(1, 2) == "H\t" then wire.waiting[m[2]] = GetTime() end
+    dequeue()
+  end
 end)
 
 C_Timer.NewTicker(15, function()
   if IsInGuild() then C_GuildInfo.GuildRoster() end
+  -- ozete yanit gelmedi: eski surum olabilir (ya da addon'u yok)
+  for name, at in pairs(wire.waiting) do
+    if GetTime() - at > 20 then
+      wire.waiting[name] = nil
+      if not wire.modern[name] then
+        wire.asked[name] = true
+        enqueue("Q", name, 0)
+      end
+    end
+  end
 end)
 
 -- loot'u yoneten: raidde yalnizca raid lideri (parti ve tek basina testte herkes)
@@ -839,7 +983,7 @@ end
 local function onLoot(msg, player)
   if issecretvalue and (issecretvalue(msg) or issecretvalue(player)) then return end
   -- sadece kayit aciksa, raid grubunda ve raid instance icindeyken
-  if (DefterdarKapali and not demo) or not player or player == "" then return end
+  if (DefterdarKarakter.kapali and not demo) or not player or player == "" then return end
   if not testMode and not demo and (not IsInRaid() or select(2, IsInInstance()) ~= "raid") then return end
   local link = msg:match("(|c.-|Hitem:.-|h|r)")
   if not link then return end
@@ -877,9 +1021,16 @@ local function onSync(msg, channel, sender)
   if blocked(sender) then return end
   heard[sender] = GetTime()
   DefterdarAyar.son[sender] = GetServerTime()
-  if msg == "P" then return end   -- "buradayim" yaniti
+  if wire.receive(sender, msg) then return end
+  if msg == "P" then   -- eski surumun "buradayim" yaniti
+    if wire.asked[sender] then
+      wire.asked[sender] = nil
+      sendHistory(sender)
+    end
+    return
+  end
   if msg == "Q" then
-    enqueue("P", sender, true)
+    enqueue("P", sender, 0)
     if GetTime() - (lastRequest[sender] or -999) > 60 then
       lastRequest[sender] = GetTime()
       sendHistory(sender)
@@ -1382,7 +1533,7 @@ local function openSR()
     end
   end)
   button(f, "Listeyi sil", 80, 120, -40, function()
-    if demo then demo.sr = nil else DefterdarSR = nil end
+    if demo then demo.sr = nil else DefterdarKarakter.sr = nil end
     status:SetText(describe())
     if refresh then refresh() end
   end, RENK.buton, RENK.sil)
@@ -2780,7 +2931,7 @@ local function makePool(parent)
   f.hint:SetWidth(270)
 
   local function nameOf(id)
-    local pool = DefterdarAyar.havuz
+    local pool = DefterdarKarakter.havuz
     if pool[id] == true then pool[id] = C_Item.GetItemNameByID(id) or true end
     return pool[id] ~= true and pool[id] or nil
   end
@@ -2788,7 +2939,7 @@ local function makePool(parent)
   -- oyunun henuz bilmedigi item'lerin adi sunucudan istenir, birazdan yeniden cizilir
   local function load()
     local missing = false
-    for id in pairs(DefterdarAyar.havuz) do
+    for id in pairs(DefterdarKarakter.havuz) do
       if not nameOf(id) then
         missing = true
         if C_Item.RequestLoadItemDataByID then C_Item.RequestLoadItemDataByID(id) end
@@ -2799,7 +2950,7 @@ local function makePool(parent)
 
   draw, box, wheel = makeList(f, "Item ID veya Item Link", 16, function()
     local data = {}
-    for id in pairs(DefterdarAyar.havuz) do
+    for id in pairs(DefterdarKarakter.havuz) do
       local name = nameOf(id)
       data[#data + 1] = { key = id, name = name or "", text = (name and name .. "  " or "") .. RENK.hexSoluk .. id .. "|r" }
     end
@@ -2825,24 +2976,24 @@ local function makePool(parent)
     end
     for _, id in ipairs(ids) do
       local name = C_Item.GetItemNameByID(id)
-      DefterdarAyar.havuz[id] = name or true
+      DefterdarKarakter.havuz[id] = name or true
       -- iki listede birden olmasin: son eklenen gecerli
-      DefterdarYoksay[tostring(id)] = nil
-      if name then DefterdarYoksay[name:lower()] = nil end
+      DefterdarKarakter.yoksay[tostring(id)] = nil
+      if name then DefterdarKarakter.yoksay[name:lower()] = nil end
     end
     draw()
     load()
     if #bad > 0 then
       return string.format(T("Bulunamadı: %s"), (table.concat(bad, ", "):sub(1, 60):gsub("|", "||")))
     end
-  end, function(id) DefterdarAyar.havuz[id] = nil end, 240, 14)
+  end, function(id) DefterdarKarakter.havuz[id] = nil end, 240, 14)
   linkBoxes[#linkBoxes + 1] = box
   f:SetScript("OnMouseWheel", function(_, delta) wheel(delta) end)
 
   -- diger officer'lar kendi listesine yapistirsin
   button(f, "Listeyi kopyala", 264, 16, -442, function()
     local ids = {}
-    for id in pairs(DefterdarAyar.havuz) do ids[#ids + 1] = id end
+    for id in pairs(DefterdarKarakter.havuz) do ids[#ids + 1] = id end
     table.sort(ids)
     if #ids == 0 then return end
     box:SetText(table.concat(ids, ","))
@@ -3535,15 +3686,15 @@ local function buildWindow()
 
   local drawIgnored, ignoreBox, wheelIgnored = makeList(opts, "Yoksayılan Item (ID veya Item Link)", 300, function()
     local data = {}
-    for key, text in pairs(DefterdarYoksay) do data[#data + 1] = { key = key, text = text } end
+    for key, text in pairs(DefterdarKarakter.yoksay) do data[#data + 1] = { key = key, text = text } end
     table.sort(data, function(a, b) return a.text < b.text end)
     return data
   end, function(text)
     local id = text:match("item:(%d+)") or text:match("^%d+$")
     local name = text:match("%[(.-)%]") or (id and C_Item.GetItemNameByID(tonumber(id))) or text
-    DefterdarYoksay[id or name:lower()] = name
-    if id then DefterdarAyar.havuz[tonumber(id)] = nil end
-  end, function(key) DefterdarYoksay[key] = nil end)
+    DefterdarKarakter.yoksay[id or name:lower()] = name
+    if id then DefterdarKarakter.havuz[tonumber(id)] = nil end
+  end, function(key) DefterdarKarakter.yoksay[key] = nil end)
   linkBoxes[#linkBoxes + 1] = ignoreBox
   opts:SetScript("OnMouseWheel", function(_, delta)
     wheelLeaders(delta)
@@ -3892,6 +4043,94 @@ end
 
 C_Timer.NewTicker(0.2, tickRoll)
 
+-- ---------- Eski ortak defter (1.7.4 oncesi) ----------
+-- Onceden butun karakterler ayni defteri kullanirdi. O veri DefterdarKayitlar ve digerlerinde
+-- oldugu gibi durur, hic degistirilmez ; istenen karaktere kopyalanir
+local askTransfer
+
+do
+local frame
+local tries = 0
+
+local function copy(value)
+  if type(value) ~= "table" then return value end
+  local out = {}
+  for k, v in pairs(value) do out[k] = copy(v) end
+  return out
+end
+
+local function transfer()
+  local redraw = refresh
+  refresh = nil   -- her kayitta degil, sonda bir kez cizilir
+  for _, e in ipairs(DefterdarKayitlar or {}) do merge(copy(e)) end
+  refresh = redraw
+  for name in pairs(DefterdarLiderler or {}) do
+    if shortName(name) ~= me() then LIDERLER[shortName(name)] = true end
+  end
+  for key, text in pairs(DefterdarYoksay or {}) do DefterdarKarakter.yoksay[key] = text end
+  for id, name in pairs(DefterdarAyar.havuz or {}) do DefterdarKarakter.havuz[id] = name end
+  DefterdarKarakter.sr = DefterdarKarakter.sr or copy(DefterdarSR)
+  DefterdarAyar.sahibi = me()
+  if refresh then refresh() end
+  sync()
+end
+
+local function build()
+  local f = popup(UIParent, "DefterdarTransfer", 440, 190, "Defteri aktar")
+  f:SetFrameStrata("FULLSCREEN_DIALOG")
+  f.what = label(f, "GameFontHighlight", "")
+  f.what:SetPoint("TOP", 0, -48)
+  f.note = label(f, "GameFontNormalSmall", "", RENK.soluk)
+  f.note:SetPoint("TOP", 0, -76)
+  f.note:SetWidth(400)
+  button(f, "Evet", 110, 100, -148, function()
+    f:Hide()
+    DefterdarKarakter.soruldu = true
+    transfer()
+    print(string.format(T("Defterdar: defter %s karakterine aktarıldı"), me()))
+  end)
+  button(f, "Hayır", 110, 230, -148, function()
+    f:Hide()
+    DefterdarKarakter.soruldu = true
+    print(T("Defterdar: bu karakter boş defterle başladı. Sonradan aktarmak için: /dd aktar"))
+  end)
+  frame = f
+end
+
+-- login: giriste kendiliginden ; baska karaktere aktarildiysa yeniden sorulmaz
+askTransfer = function(login)
+  if demo then return end
+  local count, leaders = 0, 0
+  for _, e in ipairs(DefterdarKayitlar or {}) do
+    if e.d == 0 and e.k ~= "LP" then count = count + 1 end
+  end
+  for _ in pairs(DefterdarLiderler or {}) do leaders = leaders + 1 end
+  local owner = DefterdarAyar.sahibi
+  if login and (DefterdarKarakter.soruldu or owner) then return end
+  if #(DefterdarKayitlar or {}) + leaders == 0 then
+    if not login then print(T("Defterdar: aktarılacak eski defter yok")) end
+    return
+  end
+  if login then
+    -- alt karakterde yanlislikla Evet denmesin: pencere yalnizca Officer ve ustunde kendiliginden acilir
+    if IsInGuild() and GetNumGuildMembers() == 0 and tries < 12 then
+      tries = tries + 1
+      C_Timer.After(5, function() askTransfer(true) end)
+      return
+    end
+    if blocked(me()) then
+      print(T("Defterdar: bu karakterin defteri ayrı ve boş. Eski defteri buraya almak için: /dd aktar"))
+      return
+    end
+  end
+  if not frame then build() end
+  frame.what:SetText(string.format(T("Eski ortak defter: %d kayıt, %d raid lideri"), count, leaders))
+  frame.note:SetText(string.format(T("Artık her karakterin defteri ayrı. Eski defter %s karakterine aktarılsın mı? Yalnızca raide girdiğin karakterde Evet de."), me())
+    .. (owner and "\n|cffff5555" .. string.format(T("Daha önce %s karakterine aktarıldı."), owner) .. "|r" or ""))
+  frame:Show()
+end
+end
+
 local f = CreateFrame("Frame")
 f:RegisterEvent("ADDON_LOADED")
 f:SetScript("OnEvent", function(_, event, ...)
@@ -3901,21 +4140,23 @@ f:SetScript("OnEvent", function(_, event, ...)
   end
   if event == "ADDON_LOADED" then
     if ... ~= "Defterdar" then return end
-    DefterdarKayitlar = DefterdarKayitlar or {}
-    DefterdarLiderler = DefterdarLiderler or {}
     DefterdarAyar = DefterdarAyar or {}
-    DefterdarYoksay = DefterdarYoksay or {}
+    -- defter karaktere ozel ; ayarlar (dil, tema, minimap...) butun karakterlerde ortak
+    DefterdarKarakter = DefterdarKarakter or {}
+    for _, key in ipairs({ "kayitlar", "liderler", "yoksay", "havuz" }) do
+      DefterdarKarakter[key] = DefterdarKarakter[key] or {}
+    end
     for key, value in pairs({ minimap = true, aci = 200, tooltip = true, adet = 10, sor = true, duyur = false, sure = 15, tema = "klasik" }) do
       if DefterdarAyar[key] == nil then DefterdarAyar[key] = value end
     end
     RENK = TEMALAR[DefterdarAyar.tema] or TEMALAR.klasik
-    DefterdarAyar.havuz = DefterdarAyar.havuz or {}
     DefterdarAyar.son = DefterdarAyar.son or {}   -- officer -> son yanit zamani
     buildMinimapButton()
-    if DefterdarKapali then print(T("Defterdar: loot kaydı KAPALI, açmak için /defterdar")) end
+    if DefterdarKarakter.kapali then print(T("Defterdar: loot kaydı KAPALI, açmak için /defterdar")) end
     LIDERLER = {}
-    for name in pairs(DefterdarLiderler) do LIDERLER[shortName(name)] = true end
-    DefterdarLiderler = LIDERLER
+    for name in pairs(DefterdarKarakter.liderler) do LIDERLER[shortName(name)] = true end
+    DefterdarKarakter.liderler = LIDERLER
+    C_Timer.After(4, function() askTransfer(true) end)
     C_ChatInfo.RegisterAddonMessagePrefix(PREFIX)
     if TooltipDataProcessor then
       TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, onTooltip)
@@ -3951,6 +4192,7 @@ SlashCmdList.DEFTERDAR = function(q)
   q = strtrim(q)
   if q:lower() == "sync" then sync() return end
   if q:lower() == "sr" then openSR() return end
+  if q:lower() == "aktar" then askTransfer() return end
   if q:lower() == "party" then openKura() return end
   if q:lower() == "loot" then
     dismissed = false

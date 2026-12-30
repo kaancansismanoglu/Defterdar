@@ -51,6 +51,7 @@
 | `/defterdar lider` | Ekli officer'ları listeler |
 | `/defterdar lider ekle Ad` | Officer ekler |
 | `/defterdar lider sil Ad` | Officer'ı çıkarır |
+| `/defterdar aktar` | 1.7.4 öncesindeki ortak defteri bu karaktere aktarır |
 | `/defterdar demo` | Demo modu: her şeyi tek başına denemek için uydurma raid. Hiçbir şey kaydedilmez ve gönderilmez |
 | `/defterdar demo raid` | Demoda bir hafta sonraki raide geçer |
 | `/defterdar test` | Test modu: reload'a kadar her yerde yeşil ve üstü loot'u kaydeder |
@@ -64,6 +65,7 @@ CurseForge'dan kurun ya da `Defterdar` klasörünü `World of Warcraft/_forever_
 - İki officer birbirini eklemeli, aynı guild'de ve aynı anda çevrimiçi olmalıdır.
 - Yalnızca adı `Officer` olan guild rütbesi ve üstü senkron yapabilir.
 - Kayıtlar yalnızca listenizdeki officer'lara addon fısıltısıyla gider. Son 30 günün değişiklikleri gönderilir.
+- Her karakterin defteri ayrıdır. Dil, tema gibi ayarlar ortaktır.
 - Her şey kendi bilgisayarınızdaki SavedVariables dosyasında durur. Addon'un içinde oyuncu verisi yoktur.
 - Kayıtları alan herkeste bir kopya kalır. Roll duyuruları, loot puanlarıyla birlikte raid sohbetinde herkese görünür.
 
@@ -77,6 +79,10 @@ Bu değerler `Defterdar/Defterdar.lua` dosyasının başındadır. Senkron yapan
 | `OFFICER` | Senkron yapabilen en düşük guild rütbesi |
 | `RAIDLER` | Raid filtresindeki raidler |
 | `MIN_KALITE` | Kaydedilecek en düşük item kalitesi (4 = epic) |
+
+## İletişim
+
+Hata bulduysanız ya da öneriniz varsa [GitHub](https://github.com/kaancansismanoglu/Defterdar/issues) üzerinden bildirin ya da Discord'dan ulaşın: **kaenns**
 
 ## Lisans
 

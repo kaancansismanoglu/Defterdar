@@ -53,6 +53,7 @@
 | `/defterdar lider` | Lists the officers you sync with |
 | `/defterdar lider ekle Name` | Adds an officer |
 | `/defterdar lider sil Name` | Removes an officer |
+| `/defterdar aktar` | Copies the shared book from before 1.7.4 to this character |
 | `/defterdar demo` | Demo mode: a made-up raid to try everything alone. Nothing is saved or sent |
 | `/defterdar demo raid` | Demo: skips to the next raid, a week later |
 | `/defterdar test` | Test mode: logs green and better loot anywhere, until you reload |
@@ -68,6 +69,7 @@ The addon starts in Turkish. To switch, open the window, click the gear icon and
 - Both officers must add each other, be in the same guild and be online at the same time.
 - Only the guild rank named `Officer` and the ranks above it can sync.
 - Records are sent as addon whispers, only to the officers on your list. Changes from the last 30 days are sent.
+- Each character has its own book. Settings such as language and theme are shared.
 - Everything is stored in the SavedVariables file on your own computer. The addon ships with no player data.
 - Everyone who receives records keeps a copy. Roll announcements, including loot points, are public in raid chat.
 
@@ -83,6 +85,10 @@ These values are at the top of `Defterdar/Defterdar.lua`. Everyone who syncs sho
 | `MIN_KALITE` | Lowest item quality to log (4 = epic) |
 
 Code comments are in Turkish.
+
+## Contact
+
+Found a bug or have an idea? Open an issue on [GitHub](https://github.com/kaancansismanoglu/Defterdar/issues) or message me on Discord: **kaenns**
 
 ## License
 
