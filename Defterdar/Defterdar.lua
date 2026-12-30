@@ -120,6 +120,12 @@ local function target(name)
 end
 
 local EN = {
+  ["Kayıt: |cffffaa33Sorulur|r"] = "Logging: |cffffaa33Ask|r", ["Loot kaydı"] = "Loot logging",
+  ["Defterdar: kayıt, raide girince sorulur. Ayarlar'dan değiştirebilirsin"] = "Defterdar: you will be asked when you enter a raid. You can change this in the settings",
+  ["Defterdar: bekleyen %d item kaydedildi"] = "Defterdar: %d waiting items logged",
+  ["Defterdar: kayıt KAPALI. Açmak için minimap butonuna sağ tıkla, item düşünce yeniden sorulur"] = "Defterdar: logging is OFF. Right-click the minimap button to turn it on, you will be asked again when loot drops",
+  ["Kayıt kapalı. %s kaydedilsin mi?"] = "Logging is off. Log %s?", ["%d item cevabını bekliyor"] = "%d items are waiting for your answer",
+  ["Cevabın bu raid gecesi için geçerli."] = "Your answer counts for this raid night.", ["Raide girince loot kaydını sor"] = "Ask about logging when entering a raid",
   ["Defteri aktar"] = "Move the loot book", ["Eski ortak defter: %d kayıt, %d raid lideri"] = "Old shared book: %d records, %d raid leaders",
   ["Artık her karakterin defteri ayrı. Eski defter %s karakterine aktarılsın mı? Yalnızca raide girdiğin karakterde Evet de."] = "Each character now has its own book. Copy the old book to %s? Press Yes only on the character you raid with.",
   ["Daha önce %s karakterine aktarıldı."] = "Already copied to %s.",
@@ -387,12 +393,23 @@ local setLanguage, setTheme, openSettings, linkHooked, ask, drawAsk, dropTaken, 
 local deleted = {}   -- bu oturumda silinenler (geri al)
 local testMode = false   -- /defterdar test ; kaydedilmez, /reload ile kapanir
 
+-- kayit acik mi? raide girince sorulur, cevap o gece o raid icin gecerlidir
+local gate = { held = {} }   -- held: cevap beklerken dusenler
+
 local function recordState()
-  return T(DefterdarKarakter.kapali and "Kayıt: |cffff5555Kapalı|r" or "Kayıt: |cff55dd55Açık|r")
+  local state = gate.state()
+  if state == "out" then return T("Kayıt: |cffffaa33Sorulur|r") end
+  return T(state and "Kayıt: |cff55dd55Açık|r" or "Kayıt: |cffff5555Kapalı|r")
 end
 
 -- menu butonu ve minimap sag tik ayni ayari degistirir (kaydedilir)
 local function toggleRecording()
+  local state = gate.state()
+  if demo or state == "out" then
+    if not demo then print(T("Defterdar: kayıt, raide girince sorulur. Ayarlar'dan değiştirebilirsin")) end
+    return
+  end
+  if DefterdarAyar.raidSor then gate.set(not state) return end
   DefterdarKarakter.kapali = not DefterdarKarakter.kapali
   if recordButton then recordButton:SetText(recordState()) end
   print("Defterdar: loot " .. recordState())
@@ -983,7 +1000,7 @@ end
 local function onLoot(msg, player)
   if issecretvalue and (issecretvalue(msg) or issecretvalue(player)) then return end
   -- sadece kayit aciksa, raid grubunda ve raid instance icindeyken
-  if (DefterdarKarakter.kapali and not demo) or not player or player == "" then return end
+  if not player or player == "" then return end
   if not testMode and not demo and (not IsInRaid() or select(2, IsInInstance()) ~= "raid") then return end
   local link = msg:match("(|c.-|Hitem:.-|h|r)")
   if not link then return end
@@ -993,7 +1010,8 @@ local function onLoot(msg, player)
   if not onList and (quality or 0) < (testMode and 2 or MIN_KALITE) then return end
   player = identity(player)
   local losers = dropTaken(id, player)
-  if ignored(id, name) then return end
+  local state = gate.state()
+  if state == false or ignored(id, name) then return end
   -- "Ver" ile verildiyse asama kesin ; yoksa once reserve, sonra son 10 dakikadaki MS duyurusu
   -- OS'de sorulur: item oyunun menusunden DE icin verilmis olabilir
   local gave, stage, tag = given[id], lastStage[id], nil
@@ -1005,12 +1023,21 @@ local function onLoot(msg, player)
     tag = "MS"
   end
   lastStage[id] = nil   -- sonraki kopya kendi duyurusunu bekler
-  local e = create(GetServerTime(), id, player, name, 0, raidName(), leader(), tag)
-  if losers and not e.s then
-    e.s = losers
-    change(e)
+  local t, raid, lead = GetServerTime(), raidName(), leader()
+  local function save()
+    local e = create(t, id, player, name, 0, raid, lead, tag)
+    if losers and not e.s then
+      e.s = losers
+      change(e)
+    end
+    if DefterdarAyar.sor and inCharge() and (e.k or "-") == "-" and e.d == 0 then ask(e) end
   end
-  if DefterdarAyar.sor and inCharge() and (e.k or "-") == "-" and e.d == 0 then ask(e) end
+  if state == nil then   -- henuz cevap verilmedi: item bekletilir, yeniden sorulur
+    gate.held[#gate.held + 1] = { save = save, key = gate.key() }
+    gate.check()
+  else
+    save()
+  end
 end
 
 local function onSync(msg, channel, sender)
@@ -3586,7 +3613,7 @@ local function buildWindow()
 
   -- ---------- Ayarlar ----------
   local opts = CreateFrame("Frame", "DefterdarOptions", win)
-  opts:SetSize(590, 590)
+  opts:SetSize(590, 624)
   opts:SetPoint("CENTER")
   opts:SetFrameStrata("FULLSCREEN_DIALOG")
   opts:EnableMouse(true)
@@ -3667,6 +3694,14 @@ local function buildWindow()
   button(opts, "-", 26, 460, -286, function() stepTime(-5) end)
   button(opts, "+", 26, 552, -286, function() stepTime(5) end)
 
+  local raidButton
+  row("Raide girince loot kaydını sor", -320)
+  raidButton = button(opts, "", 90, 474, -320, function()
+    DefterdarAyar.raidSor = not DefterdarAyar.raidSor
+    raidButton:SetText(onOff(DefterdarAyar.raidSor))
+    gate.check()
+  end)
+
   local drawLeaders, _, wheelLeaders = makeList(opts, "Raid Liderleri (Karakter Adı ve Soyadı)", 16, function()
     local data = {}
     for name in pairs(LIDERLER) do 
@@ -3682,7 +3717,7 @@ local function buildWindow()
     local problem = addLeader(name)
     if not problem then sync() end
     return problem
-  end, function(name) LIDERLER[name] = nil end)
+  end, function(name) LIDERLER[name] = nil end, -34)
 
   local drawIgnored, ignoreBox, wheelIgnored = makeList(opts, "Yoksayılan Item (ID veya Item Link)", 300, function()
     local data = {}
@@ -3694,7 +3729,7 @@ local function buildWindow()
     local name = text:match("%[(.-)%]") or (id and C_Item.GetItemNameByID(tonumber(id))) or text
     DefterdarKarakter.yoksay[id or name:lower()] = name
     if id then DefterdarKarakter.havuz[tonumber(id)] = nil end
-  end, function(key) DefterdarKarakter.yoksay[key] = nil end)
+  end, function(key) DefterdarKarakter.yoksay[key] = nil end, -34)
   linkBoxes[#linkBoxes + 1] = ignoreBox
   opts:SetScript("OnMouseWheel", function(_, delta)
     wheelLeaders(delta)
@@ -3702,12 +3737,12 @@ local function buildWindow()
   end)
 
   local showBackup, showPool = makeBackup(win), makePool(win)
-  button(opts, "Kaydedilecek Item'ler", 206, 16, -532, function()
+  button(opts, "Kaydedilecek Item'ler", 206, 16, -566, function()
     opts:Hide()
     showPool()
   end)
-  button(opts, demo and "Demoyu kapat" or "Demo modu", 130, 444, -532, function() toggleDemo() end)
-  button(opts, "Yedek Al / Yedekten Yükle", 206, 230, -532, function()
+  button(opts, demo and "Demoyu kapat" or "Demo modu", 130, 444, -566, function() toggleDemo() end)
+  button(opts, "Yedek Al / Yedekten Yükle", 206, 230, -566, function()
     if demo then print(T("Defterdar: demo açıkken yedek alınamaz, önce demoyu kapat")) return end
     opts:Hide()
     showBackup()
@@ -3725,6 +3760,7 @@ local function buildWindow()
     tipButton:SetText(onOff(DefterdarAyar.tooltip))
     askButton:SetText(onOff(DefterdarAyar.sor))
     sayButton:SetText(onOff(DefterdarAyar.duyur))
+    raidButton:SetText(onOff(DefterdarAyar.raidSor))
     stepTime(0)
     step(0)
     opts:Show()
@@ -3822,6 +3858,7 @@ local function rebuild(quiet)
   if giveFrame then giveFrame:Hide() end
   if restartFrame then restartFrame:Hide() end
   rollFrame, giveFrame, restartFrame = nil, nil, nil
+  gate.rebuild()
   srWindow = nil
   if kuraFrame then
     kuraFrame:Hide()
@@ -4043,6 +4080,79 @@ end
 
 C_Timer.NewTicker(0.2, tickRoll)
 
+-- ---------- Raide girince sor ----------
+do
+local frame
+
+gate.key = function() return (raidName() or "-") .. "|" .. nightOf(GetServerTime()) end
+
+-- true acik, false kapali, nil cevap bekleniyor, "out" raid disinda
+gate.state = function()
+  if demo then return true end
+  if not DefterdarAyar.raidSor then return not DefterdarKarakter.kapali end
+  if not (IsInRaid() and select(2, IsInInstance()) == "raid") then return testMode or "out" end
+  local answer = DefterdarKarakter.raid
+  if answer and answer.key == gate.key() then return answer.on end
+end
+
+-- cevap yalnizca sorulan raidin bekleyenlerini kapsar
+local function flush(keep)
+  local held, count = gate.held, 0
+  gate.held = {}
+  for _, one in ipairs(held) do
+    if keep and one.key == gate.key() then
+      one.save()
+      count = count + 1
+    end
+  end
+  return count
+end
+
+gate.set = function(on)
+  DefterdarKarakter.raid = { key = gate.key(), on = on }
+  local count = flush(on)
+  gate.check()
+  print("Defterdar: loot " .. recordState())
+  if on and count > 0 then print(string.format(T("Defterdar: bekleyen %d item kaydedildi"), count)) end
+end
+
+local function build()
+  local f = popup(UIParent, "DefterdarRaidAsk", 400, 160, "Loot kaydı")
+  f.what = label(f, "GameFontHighlight", "")
+  f.what:SetPoint("TOP", 0, -46)
+  f.note = label(f, "GameFontNormalSmall", "")
+  f.note:SetPoint("TOP", 0, -74)
+  button(f, "Evet", 110, 80, -118, function() gate.set(true) end)
+  button(f, "Hayır", 110, 210, -118, function() gate.set(false) end)
+  f.onClose = function()
+    print(T("Defterdar: kayıt KAPALI. Açmak için minimap butonuna sağ tıkla, item düşünce yeniden sorulur"))
+  end
+  frame = f
+end
+
+gate.check = function()
+  if recordButton then recordButton:SetText(recordState()) end
+  local state = gate.state()
+  if state ~= nil then
+    if frame then frame:Hide() end
+    if state ~= "out" then flush(state) end   -- olup disari cikinca bekleyenler durur
+    return
+  end
+  if not frame then build() end
+  frame.what:SetText(string.format(T("Kayıt kapalı. %s kaydedilsin mi?"), raidName() or "-"))
+  frame.note:SetText(#gate.held > 0 and "|cffffaa33" .. string.format(T("%d item cevabını bekliyor"), #gate.held) .. "|r"
+    or RENK.hexSoluk .. T("Cevabın bu raid gecesi için geçerli.") .. "|r")
+  frame:Show()
+end
+
+-- tema ya da dil degisince pencere yeniden kurulur
+gate.rebuild = function()
+  if frame then frame:Hide() end
+  frame = nil
+  if gate.state() == nil then gate.check() end
+end
+end
+
 -- ---------- Eski ortak defter (1.7.4 oncesi) ----------
 -- Onceden butun karakterler ayni defteri kullanirdi. O veri DefterdarKayitlar ve digerlerinde
 -- oldugu gibi durur, hic degistirilmez ; istenen karaktere kopyalanir
@@ -4146,13 +4256,13 @@ f:SetScript("OnEvent", function(_, event, ...)
     for _, key in ipairs({ "kayitlar", "liderler", "yoksay", "havuz" }) do
       DefterdarKarakter[key] = DefterdarKarakter[key] or {}
     end
-    for key, value in pairs({ minimap = true, aci = 200, tooltip = true, adet = 10, sor = true, duyur = false, sure = 15, tema = "klasik" }) do
+    for key, value in pairs({ minimap = true, aci = 200, tooltip = true, adet = 10, sor = true, duyur = false, sure = 15, tema = "klasik", raidSor = true }) do
       if DefterdarAyar[key] == nil then DefterdarAyar[key] = value end
     end
     RENK = TEMALAR[DefterdarAyar.tema] or TEMALAR.klasik
     DefterdarAyar.son = DefterdarAyar.son or {}   -- officer -> son yanit zamani
     buildMinimapButton()
-    if DefterdarKarakter.kapali then print(T("Defterdar: loot kaydı KAPALI, açmak için /defterdar")) end
+    if DefterdarKarakter.kapali and not DefterdarAyar.raidSor then print(T("Defterdar: loot kaydı KAPALI, açmak için /defterdar")) end
     LIDERLER = {}
     for name in pairs(DefterdarKarakter.liderler) do LIDERLER[shortName(name)] = true end
     DefterdarKarakter.liderler = LIDERLER
@@ -4161,6 +4271,9 @@ f:SetScript("OnEvent", function(_, event, ...)
     if TooltipDataProcessor then
       TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, onTooltip)
     end
+    f:RegisterEvent("PLAYER_ENTERING_WORLD")
+    f:RegisterEvent("ZONE_CHANGED_NEW_AREA")
+    f:RegisterEvent("GROUP_ROSTER_UPDATE")
     f:RegisterEvent("CHAT_MSG_LOOT")
     f:RegisterEvent("CHAT_MSG_ADDON")
     f:RegisterEvent("CHAT_MSG_RAID_WARNING")
@@ -4169,6 +4282,14 @@ f:SetScript("OnEvent", function(_, event, ...)
     f:RegisterEvent("START_LOOT_ROLL")
     if IsInGuild() then C_GuildInfo.GuildRoster() end
     C_Timer.After(10, sync)
+  elseif event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
+    C_Timer.After(3, function() gate.check() end)   -- raid adi hemen hazir olmayabilir
+  elseif event == "GROUP_ROSTER_UPDATE" then
+    -- instance icinde raide cevrilen grup ; X ile kapatilan pencere her grup degisiminde geri gelmesin
+    if gate.inRaid ~= IsInRaid() then
+      gate.inRaid = IsInRaid()
+      gate.check()
+    end
   elseif event == "CHAT_MSG_LOOT" then
     local msg, _, _, _, player = ...
     onLoot(msg, player)

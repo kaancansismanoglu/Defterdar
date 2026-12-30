@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.7.5
+
+**New**
+
+- **Defterdar now asks before logging a raid.** Logging is off by default. When you enter a raid instance with a raid group, a small window asks if this raid should be logged.
+  - Your answer counts for that raid night. You are not asked again after a death or a reload.
+  - Loot that drops before you answer is held and added if you press Yes.
+  - Changed your mind? Right-click the minimap button, or use the Logging button in the main window.
+  - To log every raid automatically as before, turn off "Ask about logging when entering a raid" in the settings.
+
+**Fixed**
+
+- With logging off, items that were already handed out stayed in the loot window.
+
+**Important**
+
+- The raid leader should press Yes. SR losses are only recorded by the raid leader's addon, so loot points depend on it.
+
 ## 1.7.4
 
 **New**
