@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.7.6
+
+**New**
+
+- **DE button in the loot window.** When nobody needs an item, open a roll for its disenchant materials.
+  - Press Give next to the winner to see the enchanters in your raid, then give the item to one of them. The game only shows professions of guild members, so pick anyone else from Whole raid.
+  - The enchanter and the winner each get a whisper that says who has the item and who gets the materials.
+  - `/dd enchanter` lists the enchanters in your guild.
+
+**Changed**
+
+- Disenchanted items are no longer logged. Older DE records stay until you delete them.
+
 ## 1.7.5
 
 **New**

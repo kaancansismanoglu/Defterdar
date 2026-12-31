@@ -120,6 +120,14 @@ local function target(name)
 end
 
 local EN = {
+  ["%s - DE edilecek, materyaller için roll atın"] = "%s - to be disenchanted, roll for the materials", ["DE için ver"] = "Give for disenchanting",
+  ["Item'i kim DE edecek?"] = "Who disenchants the item?", ["Raidde enchanter bulunamadı, herkes listelendi"] = "No enchanter found in the raid, showing everyone",
+  ["Defterdar: guild'de %d enchanter: %s"] = "Defterdar: %d enchanters in the guild: %s",
+  ["Defterdar: savaşta fısıldanamadı, %s kişisine sen söyle: %s"] = "Defterdar: could not whisper in combat, please tell %s: %s",
+  ["[Defterdar] %s DE için sana verildi, materyaller senin."] = "[Defterdar] %s was given to you to disenchant, the materials are yours.",
+  ["[Defterdar] %s DE için sana verildi. Materyalleri kazanan: %s"] = "[Defterdar] %s was given to you to disenchant. The materials go to: %s",
+  ["[Defterdar] %s materyallerini kazandın. Item DE için şu kişiye verildi: %s"] = "[Defterdar] You won the materials of %s. The item was given to: %s",
+  ["Bütün raid"] = "Whole raid", ["Yalnızca enchanter'lar"] = "Enchanters only", ["Kazanana ver"] = "Give to the winner", ["daha önce seçildi"] = "chosen before", ["Materyaller: %s"] = "Materials: %s",
   ["Kayıt: |cffffaa33Sorulur|r"] = "Logging: |cffffaa33Ask|r", ["Loot kaydı"] = "Loot logging",
   ["Defterdar: kayıt, raide girince sorulur. Ayarlar'dan değiştirebilirsin"] = "Defterdar: you will be asked when you enter a raid. You can change this in the settings",
   ["Defterdar: bekleyen %d item kaydedildi"] = "Defterdar: %d waiting items logged",
@@ -723,7 +731,12 @@ local function find(r)
   if r.m == 1 then return end
   -- iki liderin ayni dropu ayri ayri kaydetmesi
   for _, e in ipairs(book()) do
-    if e.m == 0 and e.op == r.op and e.i == r.i and math.abs(e.t - r.t) < 120 then return e end
+    if e.m == 0 and e.op == r.op and e.i == r.i and math.abs(e.t - r.t) < 120 then
+      -- DE edilen kopya ile ayni kisinin MS ya da OS ile aldigi kopya ayri seylerdir
+      local de = e.d == 1 and e.k == "DE" or r.d == 1 and r.k == "DE"
+      local other = e.d == 1 and e.k == "DE" and r.k or e.k
+      if not de or (other or "-") == "-" or other == "DE" then return e end
+    end
   end
 end
 
@@ -747,7 +760,7 @@ local function merge(r)
     local tag = e.k or "-"
     if r.k ~= "-" and (tag == "-" or r.u > e.u) then tag = r.k end
     if r.u > e.u then
-      if e.d == 0 and r.d == 1 then noticeDelete(r) end
+      if e.d == 0 and r.d == 1 and r.k ~= "DE" then noticeDelete(r) end   -- DE kaydi kendiliginden kalkar
       for k, v in pairs(r) do e[k] = v end
     end
     e.uid, e.k = uid, tag
@@ -815,6 +828,22 @@ local function create(t, id, player, name, manual, raid, lead, tag)
   table.insert(book(), e)
   publish(e)
   return e
+end
+
+-- DE edilen item deftere yazilmaz. Ayni raiddeki diger officer'lar item'in DE oldugunu bilmez ve
+-- turu "-" olarak kaydeder: silinmis kayit gonderilir ki onlarda da kalksin
+local function bury(t, id, player, name, raid, lead)
+  local e = { uid = me() .. "-" .. t .. "-" .. math.random(100000),
+    t = t, u = t + 60, d = 1, m = 0, i = id, op = player, p = player, n = name, r = raid or "-", l = lead or "-", k = "DE", b = me() }
+  local old = find(e)
+  if not old then
+    table.insert(book(), e)
+    publish(e)
+  elseif (old.k or "-") == "-" then   -- ayni kisi ayni item'i az once MS ya da OS ile aldiysa o kayda dokunulmaz
+    old.k, old.d, old.b = "DE", 1, me()
+    old.u = math.max(GetServerTime(), old.t, old.u) + 60
+    publish(old)
+  end
 end
 
 local function change(e)
@@ -980,6 +1009,7 @@ end)
 
 C_Timer.NewTicker(15, function()
   if IsInGuild() then C_GuildInfo.GuildRoster() end
+  if IsInGuild() and not gate.enchanters then gate.scan() end
   -- ozete yanit gelmedi: eski surum olabilir (ya da addon'u yok)
   for name, at in pairs(wire.waiting) do
     if GetTime() - at > 20 then
@@ -1010,6 +1040,8 @@ local function onLoot(msg, player)
   if not onList and (quality or 0) < (testMode and 2 or MIN_KALITE) then return end
   player = identity(player)
   local losers = dropTaken(id, player)
+  local passed = given[id]
+  if passed and passed[2] == "DE" and passed[1] == nameKey(player) and GetTime() - passed[3] < 120 then gate.tellMats(link, id, player) end
   local state = gate.state()
   if state == false or ignored(id, name) then return end
   -- "Ver" ile verildiyse asama kesin ; yoksa once reserve, sonra son 10 dakikadaki MS duyurusu
@@ -1017,6 +1049,8 @@ local function onLoot(msg, player)
   local gave, stage, tag = given[id], lastStage[id], nil
   if gave and gave[1] == nameKey(player) and GetTime() - gave[3] < 120 then
     tag, given[id] = gave[2], nil
+  elseif stage and stage[1] == "DE" and GetTime() - stage[2] < 600 then
+    tag = "DE"
   elseif reserved(player, id) then
     tag = "SR"
   elseif stage and stage[1] == "MS" and GetTime() - stage[2] < 600 then
@@ -1025,6 +1059,7 @@ local function onLoot(msg, player)
   lastStage[id] = nil   -- sonraki kopya kendi duyurusunu bekler
   local t, raid, lead = GetServerTime(), raidName(), leader()
   local function save()
+    if tag == "DE" then bury(t, id, player, name, raid, lead) return end
     local e = create(t, id, player, name, 0, raid, lead, tag)
     if losers and not e.s then
       e.s = losers
@@ -1364,6 +1399,7 @@ local function buildAsk()
   for k, tag in ipairs(TURLER) do
     button(f, tag, 70, 14 + (k - 1) * 77, -86, function()
       f.e.k = tag
+      if tag == "DE" then f.e.d = 1 end   -- DE kaydedilmez
       change(f.e)
     end)
   end
@@ -2006,7 +2042,7 @@ local function onRoll(text)
   for _, one in ipairs((groupNames())) do member = member or nameKey(one) == key end
   local why
   if not member then why = "grupta yok"
-  elseif roll.drop.won[key] then why = "bu itemi aldı"
+  elseif roll.drop.won[key] and roll.stage ~= "DE" then why = "bu itemi aldı"
   elseif roll.allowed and not roll.allowed[key] then why = roll.tie and "eşitlikte değil" or "SR yok"
   elseif low ~= "1" or high ~= "100" then why = "1-100 değil"
   elseif roll.seen[key] then why = "ikinci roll"
@@ -2097,6 +2133,137 @@ local function confirmGive(d, name, stage)
   f:Show()
 end
 
+-- Oyun baskalarinin meslegini yalnizca guild uyeleri icin soyler (C_Club). Instance icinde savasta
+-- bu liste gizlenir: okunabildigi son hali kullanilir
+gate.scan = function()
+  if not (C_Club and C_Club.GetGuildClubId and C_Club.GetClubMembers and C_Club.GetMemberInfo) then return end
+  local hidden = issecretvalue or function() return false end
+  local good, found = pcall(function()
+    local club = C_Club.GetGuildClubId()
+    local ids = club and C_Club.GetClubMembers(club)
+    if hidden(ids) or type(ids) ~= "table" or #ids == 0 then return end
+    local out = {}
+    for _, id in ipairs(ids) do
+      local one = C_Club.GetMemberInfo(club, id)
+      if hidden(one) then return end
+      if one then
+        if hidden(one.name) or hidden(one.profession1ID) or hidden(one.profession2ID) then return end
+        -- 333: Enchanting
+        if one.name and (one.profession1ID == 333 or one.profession2ID == 333) then out[nameKey(identity(one.name))] = identity(one.name) end
+      end
+    end
+    return out
+  end)
+  if good and found then gate.enchanters = found end
+end
+
+local function whisper(name, text)
+  if demo then print("|cffff80ff[Demo] " .. name .. ":|r " .. text) return end
+  if name == me() then print(text) return end
+  if C_ChatInfo.InChatMessagingLockdown and C_ChatInfo.InChatMessagingLockdown() then
+    print(string.format(T("Defterdar: savaşta fısıldanamadı, %s kişisine sen söyle: %s"), name, text))
+    return
+  end
+  local send = C_ChatInfo.SendChatMessage or SendChatMessage
+  send(text, "WHISPER", nil, whisperName(name))
+end
+
+-- item enchanter'in cantasina girince iki tarafa haber verilir
+gate.winners = {}   -- item id -> materyalleri kazanan
+gate.tellMats = function(link, id, enchanter)
+  local winner = gate.winners[id]
+  gate.winners[id] = nil
+  if not winner then return end
+  if nameKey(winner) == nameKey(enchanter) then
+    whisper(winner, string.format(T("[Defterdar] %s DE için sana verildi, materyaller senin."), link))
+    return
+  end
+  whisper(enchanter, string.format(T("[Defterdar] %s DE için sana verildi. Materyalleri kazanan: %s"), link, winner))
+  whisper(winner, string.format(T("[Defterdar] %s materyallerini kazandın. Item DE için şu kişiye verildi: %s"), link, enchanter))
+end
+
+-- DE: item enchanter'a verilir, materyaller roll'u kazananindir
+local function confirmMats(d, name)
+  if not gate.mats then
+    local f = popup(UIParent, "DefterdarMats", 360, 370, "DE için ver")
+    f.what = label(f, "GameFontHighlight", "")
+    f.what:SetPoint("TOP", 0, -44)
+    f.who = label(f, "GameFontNormal", "")
+    f.who:SetPoint("TOP", 0, -64)
+    f.note = label(f, "GameFontNormalSmall", "", RENK.soluk)
+    f.note:SetPoint("TOP", 0, -88)
+    f.rows, f.offset = {}, 0
+    for k = 1, 9 do
+      local row = CreateFrame("Frame", nil, f)
+      row:SetSize(328, 22)
+      row:SetPoint("TOPLEFT", 16, -108 - (k - 1) * 22)
+      fill(row, { RENK.satir[1], RENK.satir[2], RENK.satir[3], k % 2 == 0 and 0.015 or 0.045 })
+      row.who = label(row, "GameFontHighlightSmall", "")
+      row.who:SetPoint("LEFT", 6, 0)
+      row.who:SetWidth(265)
+      row.who:SetJustifyH("LEFT")
+      row.who:SetWordWrap(false)
+      button(row, "Ver", 50, 277, 0, function()
+        -- enchanter olarak gorunmeyen biri secildiyse hatirlanir ; materyali kazanan haric
+        if not row.known and row.name ~= f.winner then DefterdarAyar.deci[row.name] = true end
+        f:Hide()
+        gate.winners[f.d.id] = f.winner
+        handOut(f.d, row.name, "DE")
+      end)
+      f.rows[k] = row
+    end
+    f.draw = function()
+      local names, list = groupNames(), {}
+      for _, one in ipairs(names) do
+        local known = demo and (one == "Oswin Thorne" or one == "Ilsa Greywater") and "Enchanter" or gate.enchanters and gate.enchanters[nameKey(one)] and "Enchanter" or DefterdarAyar.deci[one] and "daha önce seçildi"
+        list[#list + 1] = { name = one, known = known }
+      end
+      local count = 0
+      for _, one in ipairs(list) do if one.known then count = count + 1 end end
+      local everyone = f.all or count == 0
+      for k = #list, 1, -1 do if not everyone and not list[k].known then table.remove(list, k) end end
+      table.sort(list, function(a, b)
+        if (a.known ~= nil and a.known ~= false) ~= (b.known ~= nil and b.known ~= false) then return a.known and true or false end
+        return a.name < b.name
+      end)
+      f.offset = math.max(0, math.min(f.offset, #list - #f.rows))
+      for k, row in ipairs(f.rows) do
+        local one = list[k + f.offset]
+        row:SetShown(one ~= nil)
+        if one then
+          row.name, row.known = one.name, one.known
+          row.who:SetText(painted(one.name) .. (one.known and "  " .. RENK.hexSoluk .. T(one.known) .. "|r" or ""))
+        end
+      end
+      f.note:SetText(count == 0 and T("Raidde enchanter bulunamadı, herkes listelendi") or T("Item'i kim DE edecek?"))
+      f.more:SetShown(count > 0)
+      f.more:SetText(T(f.all and "Yalnızca enchanter'lar" or "Bütün raid"))
+    end
+    f:EnableMouseWheel(true)
+    f:SetScript("OnMouseWheel", function(_, delta)
+      f.offset = f.offset - delta
+      f.draw()
+    end)
+    f.more = button(f, "", 158, 16, -330, function()
+      f.all, f.offset = not f.all, 0
+      f.draw()
+    end)
+    button(f, "Kazanana ver", 158, 186, -330, function()
+      f:Hide()
+      gate.winners[f.d.id] = f.winner
+      handOut(f.d, f.winner, "DE")
+    end)
+    gate.mats = f
+  end
+  gate.scan()
+  local f = gate.mats
+  f.d, f.winner, f.all, f.offset = d, name, false, 0
+  f.what:SetText(d.link)
+  f.who:SetText(string.format(T("Materyaller: %s"), painted(name)))
+  f.draw()
+  f:Show()
+end
+
 local function buildRolls()
   local f = CreateFrame("Frame", "DefterdarRolls", dropFrame)
   f:SetPoint("TOPLEFT", dropFrame, "BOTTOMLEFT", 0, -6)
@@ -2105,17 +2272,19 @@ local function buildRolls()
   f.rows = {}
   for k = 1, 10 do
     local row = CreateFrame("Frame", nil, f)
-    row:SetSize(336, 22)
+    row:SetSize(374, 22)
     row:SetPoint("TOPLEFT", 12, -38 - (k - 1) * 22)
     fill(row, { RENK.satir[1], RENK.satir[2], RENK.satir[3], k % 2 == 0 and 0.015 or 0.045 })
     row.who = label(row, "GameFontHighlightSmall", "")
     row.who:SetPoint("LEFT", 6, 0)
-    row.who:SetWidth(210)
+    row.who:SetWidth(248)
     row.who:SetJustifyH("LEFT")
     row.who:SetWordWrap(false)
     row.value = label(row, "GameFontHighlight", "")
     row.value:SetPoint("RIGHT", -56, 0)
-    button(row, "Ver", 44, 290, 0, function() confirmGive(roll.drop, row.name, roll.stage) end)
+    button(row, "Ver", 44, 328, 0, function()
+      if roll.stage == "DE" then confirmMats(roll.drop, row.name) else confirmGive(roll.drop, row.name, roll.stage) end
+    end)
     f.rows[k] = row
   end
   f.empty = label(f, "GameFontNormalSmall", "henüz roll yok", RENK.soluk)
@@ -2203,7 +2372,7 @@ drawRolls = function()
       local bonus = one.bonus or (roll.stage == "SR" and not roll.tie and bonusOf(one.name, points)) or 0
       row.who:SetText((one.value and place .. ". " or "    ") .. painted(one.name) ..
         (bonus > 0 and " |cff55dd55+" .. bonus .. "|r" or "") ..
-        (gotBefore(one.name, roll.drop.id) and "|cffffaa33" .. T(" (daha önce aldı)") .. "|r" or "") ..
+        (roll.stage ~= "DE" and gotBefore(one.name, roll.drop.id) and "|cffffaa33" .. T(" (daha önce aldı)") .. "|r" or "") ..
         (one.value and one.value == tied and "|cffffaa33" .. T("  (eşit)") .. "|r" or ""))
       local winner = place == 1 and one.value and not tied
       local extra = one.value and bonus > 0 and "|cff7a8090" .. one.raw .. "+" .. bonus .. " = |r" or ""
@@ -2220,11 +2389,11 @@ drawRolls = function()
   f.more:SetPoint("BOTTOMRIGHT", tied and -128 or -12, 8)
   f.showClock()
   local foot = (#roll.bad > 0 or tied or roll.ends) and 32 or 8
-  f:SetSize(360, 40 + math.max(1, math.min(#all, #f.rows)) * 22 + foot)
+  f:SetSize(398, 40 + math.max(1, math.min(#all, #f.rows)) * 22 + foot)
   f:SetShown(not roll.hidden)
 end
 
--- sira: once SR, SR yoksa MS, MS de yoksa OS ; asama = "SR", "MS" ya da "OS"
+-- sira: once SR, SR yoksa MS, MS de yoksa OS ; asama = "SR", "MS", "OS" ; kimse istemezse "DE"
 -- sohbet satiri en fazla 255 bayt: isimler sigmazsa birden cok mesaja bolunur
 local function announce(d, stage)
   if not inCharge() then return end   -- pencere acikken liderlik devredildi
@@ -2237,6 +2406,8 @@ local function announce(d, stage)
     say(string.format(T(#names == 0 and "%s - SR yok, MS roll atın" or "%s - MS roll atın"), link) .. rollSuffix())
   elseif stage == "OS" then
     say(string.format(T("%s - MS yok, OS roll atın"), link) .. rollSuffix())
+  elseif stage == "DE" then
+    say(string.format(T("%s - DE edilecek, materyaller için roll atın"), link) .. rollSuffix())
   elseif #names == 1 then
     say(string.format(T("%s - SR: %s"), link, names[1]))
   else
@@ -2330,7 +2501,7 @@ drawDrops = function()
     local row = dropFrame.rows[k]
     if not row then
       row = CreateFrame("Frame", nil, dropFrame)
-      row:SetSize(332, 16)
+      row:SetSize(370, 16)
       row:EnableMouse(true)
       row.item = label(row, "GameFontHighlight", "")
       row.item:SetPoint("LEFT", 0, 0)
@@ -2338,14 +2509,14 @@ drawDrops = function()
       row.item:SetJustifyH("LEFT")
       row.item:SetWordWrap(false)
       row.stages = {}
-      for n, stage in ipairs({ "SR", "MS", "OS" }) do
+      for n, stage in ipairs(TURLER) do
         row.stages[stage] = button(row, stage, 34, 222 + (n - 1) * 37, 3, function()
           pressStage(row.drop, stage)
         end)
       end
       row.names = label(row, "GameFontHighlightSmall", "")
       row.names:SetPoint("TOPLEFT", 8, -18)
-      row.names:SetWidth(320)
+      row.names:SetWidth(358)
       row.names:SetJustifyH("LEFT")
       row:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
@@ -2373,7 +2544,7 @@ drawDrops = function()
       y = y - 18 - (row.names:GetStringHeight() or 12) - 10
     end
   end
-  dropFrame:SetSize(360, 6 - y)
+  dropFrame:SetSize(398, 6 - y)
   dropFrame:SetShown(not dismissed)
 end
 
@@ -2491,7 +2662,7 @@ dropTaken = function(id, player)
         table.remove(drops, k)
       else
         -- kalan kopya icin sifirdan duyuru ve roll ; alan kisi tekrar katilamaz
-        d.won[nameKey(player)] = true
+        if d.stage ~= "DE" then d.won[nameKey(player)] = true end   -- DE'de item'i enchanter alir
         d.stage, announcedAt[id] = nil, nil
       end
       drawDrops()
@@ -3918,6 +4089,7 @@ demoRolls = function(names)
 end
 
 local function resetDrops()
+  if gate.mats then gate.mats:Hide() end
   if giveFrame then giveFrame:Hide() end
   if restartFrame then restartFrame:Hide() end
   if dropFrame then dropFrame:Hide() end
@@ -3965,7 +4137,7 @@ local function startDemo()
   add(2, 3, "Oswin Thorne", 16914, "Netherwind Crown", "MS")
   add(1, 9, "Selka Dunmarrow", 17075, "Vis'kag the Bloodletter", "SR", "Tovik Ashmere=55+5@;Brannoc Vale=38@;Rulf Stonewick=29@")
   add(1, 6, "Dargan Pike", 16939, "Dragonstalker's Helm", "SR")
-  add(1, 3, "Maren Estwick", 17067, "Ancient Cornerstone Grimoire", "DE")
+  add(1, 3, "Maren Estwick", 17067, "Ancient Cornerstone Grimoire", "OS")
   add(0, 3, "Ilsa Greywater", 16900, "Stormrage Cover", "OS")
   add(0, 2, "Vessa Karn", 18813, "Ring of Binding", "SR", "Oswin Thorne=72;Maren Estwick=15")
   local old = {}
@@ -4148,7 +4320,8 @@ end
 -- tema ya da dil degisince pencere yeniden kurulur
 gate.rebuild = function()
   if frame then frame:Hide() end
-  frame = nil
+  if gate.mats then gate.mats:Hide() end
+  frame, gate.mats = nil, nil
   if gate.state() == nil then gate.check() end
 end
 end
@@ -4260,6 +4433,7 @@ f:SetScript("OnEvent", function(_, event, ...)
       if DefterdarAyar[key] == nil then DefterdarAyar[key] = value end
     end
     RENK = TEMALAR[DefterdarAyar.tema] or TEMALAR.klasik
+    DefterdarAyar.deci = DefterdarAyar.deci or {}   -- elle secilen enchanter'lar
     DefterdarAyar.son = DefterdarAyar.son or {}   -- officer -> son yanit zamani
     buildMinimapButton()
     if DefterdarKarakter.kapali and not DefterdarAyar.raidSor then print(T("Defterdar: loot kaydı KAPALI, açmak için /defterdar")) end
@@ -4283,7 +4457,10 @@ f:SetScript("OnEvent", function(_, event, ...)
     if IsInGuild() then C_GuildInfo.GuildRoster() end
     C_Timer.After(10, sync)
   elseif event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
-    C_Timer.After(3, function() gate.check() end)   -- raid adi hemen hazir olmayabilir
+    C_Timer.After(3, function()
+      gate.scan()
+      gate.check()
+    end)   -- raid adi hemen hazir olmayabilir
   elseif event == "GROUP_ROSTER_UPDATE" then
     -- instance icinde raide cevrilen grup ; X ile kapatilan pencere her grup degisiminde geri gelmesin
     if gate.inRaid ~= IsInRaid() then
@@ -4314,6 +4491,14 @@ SlashCmdList.DEFTERDAR = function(q)
   if q:lower() == "sync" then sync() return end
   if q:lower() == "sr" then openSR() return end
   if q:lower() == "aktar" then askTransfer() return end
+  if q:lower() == "enchanter" then
+    gate.scan()
+    local names = {}
+    for _, name in pairs(gate.enchanters or {}) do names[#names + 1] = name end
+    table.sort(names)
+    print(string.format(T("Defterdar: guild'de %d enchanter: %s"), #names, #names > 0 and table.concat(names, ", ") or "-"))
+    return
+  end
   if q:lower() == "party" then openKura() return end
   if q:lower() == "loot" then
     dismissed = false

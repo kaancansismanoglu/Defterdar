@@ -19,9 +19,10 @@
 ## Özellikler
 
 - **Otomatik kayıt:** Raide girince Defterdar kaydedilsin mi diye sorar. Evet derseniz epic ve üstü loot chatten kaydedilir. Reserve edilenler ve kendi listenizdeki item'ler her kalitede kaydedilir. Kayıt kapatılabilir, istenmeyen itemler yoksayılabilir.
-- **SR, MS, OS ve DE:** Her kaydın bir türü vardır. Raid lideri roll'u Defterdar'dan açarsa SR ve MS kendiliğinden yazılır, diğer durumlarda küçük bir pencere sorar.
+- **SR, MS ve OS:** Her kaydın bir türü vardır. Raid lideri roll'u Defterdar'dan açarsa SR ve MS kendiliğinden yazılır, diğer durumlarda küçük bir pencere sorar.
 - **Soft reserve:** Düşen itemi kimlerin reserve ettiği ve daha önce kimin aldığı görünür. Butonla ya da otomatik duyurulabilir.
 - **Roll:** Geri sayım (varsayılan 15 saniye), SR'da yalnızca reserve edenler, geç ve geçersiz roll'lar sayılmaz, eşitlikte tekrar roll, ilk üç raid sohbetine yazılır. Aynı itemden birden fazla düşerse her biri ayrı roll'lanır.
+- **DE:** Kimsenin istemediği item'in materyalleri için roll açın, raiddeki enchanter'ı listeden seçin, iki tarafa da özel mesaj gitsin. Bu item'ler kaydedilmez.
 - **Master Loot:** Item, roll listesinden onaylanarak verilir.
 - **SR kaybedenler ve loot puanı:** Reserve ettiği iteme roll atıp kaybedenler listelenir, officer tek tıkla +5 verir. Puan sonraki raidden itibaren SR roll'una eklenir, birikir ve SR item'i kazanınca sıfırlanır.
 - **Officer senkronu:** Eklenen, düzeltilen ve silinen kayıtlar seçtiğiniz officer'larla paylaşılır.
@@ -51,6 +52,7 @@
 | `/defterdar lider` | Ekli officer'ları listeler |
 | `/defterdar lider ekle Ad` | Officer ekler |
 | `/defterdar lider sil Ad` | Officer'ı çıkarır |
+| `/defterdar enchanter` | Guild'deki enchanter'ları listeler |
 | `/defterdar aktar` | 1.7.4 öncesindeki ortak defteri bu karaktere aktarır |
 | `/defterdar demo` | Demo modu: her şeyi tek başına denemek için uydurma raid. Hiçbir şey kaydedilmez ve gönderilmez |
 | `/defterdar demo raid` | Demoda bir hafta sonraki raide geçer |

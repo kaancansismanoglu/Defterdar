@@ -19,9 +19,10 @@
 ## Features
 
 - **Automatic logging:** when you enter a raid, Defterdar asks if it should log it. Epic and better loot is then logged from chat. Reserved items and items on your own list are logged at any quality. You can turn logging off or ignore single items.
-- **SR, MS, OS and DE:** every record has a type. SR and MS are set automatically when the raid leader runs the roll in Defterdar. Otherwise a small window asks.
+- **SR, MS and OS:** every record has a type. SR and MS are set automatically when the raid leader runs the roll in Defterdar. Otherwise a small window asks.
 - **Soft reserves:** see who reserved a dropped item and who already got it before. Reserved drops can be announced by button or automatically.
 - **Rolls:** a countdown (15 seconds by default), reservers only for SR, late and invalid rolls left out, tie rerolls, and the top three in raid chat. Several copies of an item are rolled one by one.
+- **Disenchanting:** roll for the materials of an unwanted item, pick an enchanter from the raid, and both players are told by whisper. These items are not logged.
 - **Master Loot:** give the item from the roll list after a confirmation.
 - **SR losses and loot points:** see who rolled on a reserve and lost. An officer can give them +5 with one click. Points count on SR rolls from the next raid on, add up, and reset when the player wins an SR item.
 - **Officer sync:** new, edited and deleted records are shared between the officers you choose.
@@ -53,6 +54,7 @@
 | `/defterdar lider` | Lists the officers you sync with |
 | `/defterdar lider ekle Name` | Adds an officer |
 | `/defterdar lider sil Name` | Removes an officer |
+| `/defterdar enchanter` | Lists the enchanters in your guild |
 | `/defterdar aktar` | Copies the shared book from before 1.7.4 to this character |
 | `/defterdar demo` | Demo mode: a made-up raid to try everything alone. Nothing is saved or sent |
 | `/defterdar demo raid` | Demo: skips to the next raid, a week later |
